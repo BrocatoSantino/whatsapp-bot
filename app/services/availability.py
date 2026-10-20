@@ -64,8 +64,19 @@ def get_available_slots(db: Session, target_date: date, service_id: int, tenant_
     if not service:
         return []
     
+    # Chequeo de bloqueo de día completo
+    full_block = db.query(BlockedTime).filter(
+        BlockedTime.tenant_id == tenant_id,
+        BlockedTime.date == target_date,
+        BlockedTime.start_time.is_(None),
+        BlockedTime.end_time.is_(None)
+    ).first()
+    if full_block:
+        return []
+
     duration = service.duration_minutes
     slot_duration_minutes = tenant.slot_duration_minutes or 45
+    step_minutes = max(duration, slot_duration_minutes)
     
     day_str = str(target_date.weekday())
     try:
@@ -84,6 +95,36 @@ def get_available_slots(db: Session, target_date: date, service_id: int, tenant_
     if not business_shifts:
         return []
     
+    # Parsear y ordenar las franjas horarias del día
+    parsed_shifts = []
+    for shift in business_shifts:
+        try:
+            sh, sm = map(int, shift["start"].split(":"))
+            eh, em = map(int, shift["end"].split(":"))
+            s_dt = datetime.combine(target_date, time(sh, sm))
+            e_dt = datetime.combine(target_date, time(eh, em))
+            if s_dt < e_dt:
+                parsed_shifts.append((s_dt, e_dt))
+        except (ValueError, KeyError, AttributeError):
+            continue
+
+    if not parsed_shifts:
+        return []
+
+    parsed_shifts.sort(key=lambda x: x[0])
+
+    # Unir franjas laborales contiguas o solapadas si existieran
+    merged_shifts = []
+    for s_start, s_end in parsed_shifts:
+        if not merged_shifts:
+            merged_shifts.append((s_start, s_end))
+        else:
+            last_s, last_e = merged_shifts[-1]
+            if s_start <= last_e:
+                merged_shifts[-1] = (last_s, max(last_e, s_end))
+            else:
+                merged_shifts.append((s_start, s_end))
+
     # Recopilar todos los intervalos ocupados (busy_start, busy_end) para target_date
     busy_intervals = []
 
@@ -130,49 +171,54 @@ def get_available_slots(db: Session, target_date: date, service_id: int, tenant_
     ar_tz = timezone(timedelta(hours=-3))
     now = datetime.now(ar_tz).replace(tzinfo=None)
     
-    candidate_starts = set()
-
-    # Genera slots candidatos para cada turno
-    for shift in business_shifts:
-        try:
-            start_hour, start_minute = map(int, shift["start"].split(":"))
-            end_hour, end_minute = map(int, shift["end"].split(":"))
-        except (ValueError, KeyError, AttributeError):
-            continue
-        
-        start_datetime = datetime.combine(target_date, time(start_hour, start_minute))
-        end_datetime = datetime.combine(target_date, time(end_hour, end_minute))
-        
-        # 1. Grilla estándar desde el inicio de la franja
-        current = start_datetime
-        while current + timedelta(minutes=duration) <= end_datetime:
-            candidate_starts.add(current)
-            current += timedelta(minutes=slot_duration_minutes)
-
-        # 2. Resincronización: al terminar un turno dentro de esta franja, habilitar el siguiente
-        for bs, be in busy_intervals:
-            if start_datetime <= be and be + timedelta(minutes=duration) <= end_datetime:
-                current = be
-                while current + timedelta(minutes=duration) <= end_datetime:
-                    candidate_starts.add(current)
-                    current += timedelta(minutes=slot_duration_minutes)
-
     available_slots = []
-    for slot_start in sorted(candidate_starts):
-        slot_end = slot_start + timedelta(minutes=duration)
 
-        if not include_past and target_date == now.date() and slot_start <= now:
-            continue
+    for shift_start, shift_end in merged_shifts:
+        # Filtrar y recortar intervalos ocupados que toquen esta franja
+        clipped_busy = []
+        for bs, be in busy_intervals:
+            if be <= shift_start or bs >= shift_end:
+                continue
+            clipped_busy.append((max(bs, shift_start), min(be, shift_end)))
+        
+        clipped_busy.sort(key=lambda x: x[0])
+        
+        # Unir intervalos ocupados solapados o contiguos dentro de la franja
+        merged_busy = []
+        for bs, be in clipped_busy:
+            if not merged_busy:
+                merged_busy.append((bs, be))
+            else:
+                last_s, last_e = merged_busy[-1]
+                if bs <= last_e:
+                    merged_busy[-1] = (last_s, max(last_e, be))
+                else:
+                    merged_busy.append((bs, be))
+                    
+        # Extraer intervalos libres continuos dentro de la franja
+        free_intervals = []
+        curr_free = shift_start
+        for bs, be in merged_busy:
+            if bs > curr_free:
+                free_intervals.append((curr_free, bs))
+            curr_free = max(curr_free, be)
+        if curr_free < shift_end:
+            free_intervals.append((curr_free, shift_end))
             
-        # Dos intervalos [slot_start, slot_end) y [busy_start, busy_end) se solapan sii:
-        # slot_start < busy_end and busy_start < slot_end
-        is_free = True
-        for busy_start, busy_end in busy_intervals:
-            if slot_start < busy_end and busy_start < slot_end:
-                is_free = False
-                break
-                
-        if is_free:
-            available_slots.append(slot_start.time())
-            
-    return available_slots
+        # Generar slots en cada ventana libre respetando la cadencia de atención
+        for fs, fe in free_intervals:
+            curr = fs
+            while curr + timedelta(minutes=duration) <= fe:
+                if include_past or target_date != now.date() or curr > now:
+                    available_slots.append(curr.time())
+                curr += timedelta(minutes=step_minutes)
+
+    # Evitar posibles duplicados preservando orden cronológico
+    seen = set()
+    unique_slots = []
+    for s in available_slots:
+        if s not in seen:
+            seen.add(s)
+            unique_slots.append(s)
+
+    return unique_slots
