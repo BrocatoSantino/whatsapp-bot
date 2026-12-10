@@ -3,6 +3,32 @@ import json
 from sqlalchemy.orm import Session
 from app.models import Appointment, Service, Tenant, BlockedTime
 
+def _get_tenant_schedule_rules(tenant: Tenant) -> tuple[list[int], dict]:
+    """Extrae días laborables y excepciones de horario del tenant."""
+    try:
+        working_days = json.loads(tenant.working_days)
+    except (json.JSONDecodeError, TypeError):
+        working_days = [0, 1, 2, 3, 4, 5]
+
+    try:
+        overrides = json.loads(tenant.day_overrides or '{}')
+    except (json.JSONDecodeError, TypeError):
+        overrides = {}
+
+    return working_days, overrides
+
+
+def _is_weekday_open(target_date: date, working_days: list[int], overrides: dict) -> bool:
+    """Indica si el día de la semana corresponde a un día de atención del tenant."""
+    day_str = str(target_date.weekday())
+    is_working_day = target_date.weekday() in working_days
+    has_override = day_str in overrides
+
+    if has_override and overrides[day_str]:
+        return len(overrides[day_str]) > 0
+    return is_working_day
+
+
 def get_available_dates(db: Session, tenant_id: int, days_ahead: int = 7) -> list[date]:
     """Retorna los próximos días hábiles basándose en los horarios del tenant y excepciones."""
     available_dates = []
@@ -11,31 +37,14 @@ def get_available_dates(db: Session, tenant_id: int, days_ahead: int = 7) -> lis
     if not tenant:
         return []
     
-    try:
-        working_days = json.loads(tenant.working_days)
-    except (json.JSONDecodeError, TypeError):
-        working_days = [0, 1, 2, 3, 4, 5]
-        
-    try:
-        overrides = json.loads(tenant.day_overrides or '{}')
-    except (json.JSONDecodeError, TypeError):
-        overrides = {}
+    working_days, overrides = _get_tenant_schedule_rules(tenant)
         
     # Hora local de Argentina (UTC-3)
     ar_tz = timezone(timedelta(hours=-3))
     current_date = datetime.now(ar_tz).date()
     
     while len(available_dates) < days_ahead:
-        day_str = str(current_date.weekday())
-        is_working_day = current_date.weekday() in working_days
-        has_override = day_str in overrides
-        
-        if has_override and overrides[day_str]:
-            day_is_open = len(overrides[day_str]) > 0
-        else:
-            day_is_open = is_working_day
-            
-        if day_is_open:
+        if _is_weekday_open(current_date, working_days, overrides):
             # Check if there is a full day block
             full_block = db.query(BlockedTime).filter(
                 BlockedTime.tenant_id == tenant_id,
@@ -49,6 +58,37 @@ def get_available_dates(db: Session, tenant_id: int, days_ahead: int = 7) -> lis
         current_date += timedelta(days=1)
         
     return available_dates
+
+
+def get_specific_available_dates(db: Session, tenant_id: int, candidate_dates: list[date]) -> list[date]:
+    """Filtra una lista fija de fechas (ej. Fiestas) manteniendo solo fechas futuras abiertas y no bloqueadas."""
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    if not tenant or not candidate_dates:
+        return []
+
+    working_days, overrides = _get_tenant_schedule_rules(tenant)
+    ar_tz = timezone(timedelta(hours=-3))
+    today = datetime.now(ar_tz).date()
+
+    upcoming_dates = sorted({d for d in candidate_dates if d >= today})
+    if not upcoming_dates:
+        return []
+
+    blocked_dates = {
+        row[0]
+        for row in db.query(BlockedTime.date).filter(
+            BlockedTime.tenant_id == tenant_id,
+            BlockedTime.date.in_(upcoming_dates),
+            BlockedTime.start_time.is_(None),
+            BlockedTime.end_time.is_(None),
+        ).all()
+    }
+
+    return [
+        d
+        for d in upcoming_dates
+        if _is_weekday_open(d, working_days, overrides) and d not in blocked_dates
+    ]
 
 def get_available_slots(db: Session, target_date: date, service_id: int, tenant_id: int, include_past: bool = False) -> list[time]:
     """

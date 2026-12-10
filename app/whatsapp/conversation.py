@@ -12,7 +12,7 @@ from app.services.appointment import (
     cancel_appointment,
     get_all_services
 )
-from app.services.availability import get_available_dates, get_available_slots
+from app.services.availability import get_available_dates, get_available_slots, get_specific_available_dates
 from app.models import Tenant, ConversationState, Appointment
 from app.database import SessionLocal
 
@@ -31,6 +31,14 @@ MESES = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "
 
 HUMAN_KEYWORDS = {'humano', 'persona', 'hablar', 'ayuda', 'recepcion', 'dueño', 'encargado'}
 MENU_KEYWORDS = {'menu', 'menú', 'hola', 'inicio', 'volver', 'empezar'}
+
+HOLIDAY_BOOKING_DATES = [
+    datetime.date(2026, 12, 23),
+    datetime.date(2026, 12, 24),
+    datetime.date(2026, 12, 30),
+    datetime.date(2026, 12, 31),
+]
+HOLIDAY_TRIGGER_VALUES = ("sacar_turno_fiestas", "fiestas", "4")
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -243,7 +251,7 @@ async def handle_message(phone: str, name: str, message: str, message_id: str, d
 
         if state == "IDLE":
             # Aceptar acciones directas desde botones de confirmación previos
-            if msg in ("sacar_turno", "1"):
+            if msg in ("sacar_turno", "1", *HOLIDAY_TRIGGER_VALUES):
                 update_conversation(db, tenant.id, phone, "MENU")
                 await _handle_menu(phone, msg, get_conversation(db, tenant.id, phone), db, tenant)
             elif msg in ("mis_turnos", "2"):
@@ -292,12 +300,33 @@ async def _handle_idle(phone: str, name: str, db: Session, tenant: Tenant):
     contact_msg = f"\n📞 Si necesitás contactar a un humano, podés hablar al: {display_phone}" if display_phone else ""
     body = (f"💈 {greeting} Soy el asistente de *{tenant.name}*{address_line}{contact_msg}\n\n"
             f"¿Qué necesitás?")
-    buttons = [
-        {"id": "sacar_turno", "title": "📅 Sacar turno"},
-        {"id": "mis_turnos", "title": "📋 Mis turnos"},
-        {"id": "cancelar_turno", "title": "❌ Cancelar turno"},
-    ]
-    await send_reply_buttons(phone, body, buttons, tenant.wa_phone_number_id, tenant.wa_access_token)
+
+    holiday_dates = get_specific_available_dates(db, tenant.id, HOLIDAY_BOOKING_DATES)
+    if holiday_dates:
+        if len(holiday_dates) == 1:
+            holiday_desc = f"{holiday_dates[0].day} de diciembre"
+        else:
+            days_prefix = ", ".join(str(d.day) for d in holiday_dates[:-1])
+            holiday_desc = f"{days_prefix} y {holiday_dates[-1].day} de diciembre"
+
+        sections = [{
+            "title": "Opciones disponibles",
+            "rows": [
+                {"id": "sacar_turno", "title": "📅 Sacar turno"},
+                {"id": "sacar_turno_fiestas", "title": "🎄 Turno para Fiestas", "description": holiday_desc},
+                {"id": "mis_turnos", "title": "📋 Mis turnos"},
+                {"id": "cancelar_turno", "title": "❌ Cancelar turno"},
+            ]
+        }]
+        await send_list(phone, body, "Ver opciones", sections, tenant.wa_phone_number_id, tenant.wa_access_token)
+    else:
+        buttons = [
+            {"id": "sacar_turno", "title": "📅 Sacar turno"},
+            {"id": "mis_turnos", "title": "📋 Mis turnos"},
+            {"id": "cancelar_turno", "title": "❌ Cancelar turno"},
+        ]
+        await send_reply_buttons(phone, body, buttons, tenant.wa_phone_number_id, tenant.wa_access_token)
+
     update_conversation(db, tenant.id, phone, "MENU")
 
 # ---------------------------------------------------------------------------
@@ -307,7 +336,8 @@ async def _handle_idle(phone: str, name: str, db: Session, tenant: Tenant):
 async def _handle_menu(phone: str, message: str, conv: dict, db: Session, tenant: Tenant):
 
     # ---- SACAR TURNO ----
-    if message in ("sacar_turno", "1"):
+    if message in ("sacar_turno", "1", *HOLIDAY_TRIGGER_VALUES):
+        holiday_mode = message in HOLIDAY_TRIGGER_VALUES
         services = get_all_services(db, tenant.id)
         if not services:
             await send_message(phone, "No hay servicios disponibles ahora mismo 😕\nEscribí *menu* para volver.", tenant.wa_phone_number_id, tenant.wa_access_token)
@@ -321,7 +351,7 @@ async def _handle_menu(phone: str, message: str, conv: dict, db: Session, tenant
             service_name = default_service.name
             price_fmt = f"${default_service.price:,.0f}".replace(",", ".")
 
-            await _send_date_list(phone, service_id, service_name, price_fmt, db, tenant)
+            await _send_date_list(phone, service_id, service_name, price_fmt, db, tenant, holiday_mode=holiday_mode)
         else:
             # Si hay 2 o más servicios, mostramos lista para elegir
             rows = []
@@ -349,7 +379,7 @@ async def _handle_menu(phone: str, message: str, conv: dict, db: Session, tenant
                 tenant.wa_phone_number_id,
                 tenant.wa_access_token
             )
-            update_conversation(db, tenant.id, phone, "CHOOSING_SERVICE", {"services": services_data})
+            update_conversation(db, tenant.id, phone, "CHOOSING_SERVICE", {"services": services_data, "holiday_mode": holiday_mode})
 
     # ---- MIS TURNOS ----
     elif message in ("mis_turnos", "2"):
@@ -423,15 +453,33 @@ async def _handle_choosing_service(phone: str, message: str, conv: dict, db: Ses
         return
 
     # Mostrar fechas disponibles
-    await _send_date_list(phone, chosen_service["id"], chosen_service["name"], chosen_service["price_fmt"], db, tenant)
+    holiday_mode = conv["data"].get("holiday_mode", False)
+    await _send_date_list(phone, chosen_service["id"], chosen_service["name"], chosen_service["price_fmt"], db, tenant, holiday_mode=holiday_mode)
 
 # ---------------------------------------------------------------------------
 # Helper para mandar lista de días
 # ---------------------------------------------------------------------------
-async def _send_date_list(phone: str, service_id: int, service_name: str, service_price_fmt: str, db: Session, tenant: Tenant):
-    dates = get_available_dates(db, tenant.id, days_ahead=7)
+async def _send_date_list(
+    phone: str,
+    service_id: int,
+    service_name: str,
+    service_price_fmt: str,
+    db: Session,
+    tenant: Tenant,
+    holiday_mode: bool = False,
+):
+    if holiday_mode:
+        dates = get_specific_available_dates(db, tenant.id, HOLIDAY_BOOKING_DATES)
+    else:
+        dates = get_available_dates(db, tenant.id, days_ahead=7)
+
     if not dates:
-        await send_message(phone, "No hay fechas disponibles en los próximos días 😕\nEscribí *menu* para volver.", tenant.wa_phone_number_id, tenant.wa_access_token)
+        empty_msg = (
+            "No hay fechas disponibles para las Fiestas 😕\nEscribí *menu* para volver."
+            if holiday_mode
+            else "No hay fechas disponibles en los próximos días 😕\nEscribí *menu* para volver."
+        )
+        await send_message(phone, empty_msg, tenant.wa_phone_number_id, tenant.wa_access_token)
         reset_conversation(db, tenant.id, phone)
         return
 
@@ -461,9 +509,14 @@ async def _send_date_list(phone: str, service_id: int, service_name: str, servic
     })
 
     sections = [{"title": "Días disponibles", "rows": rows}]
+    body_text = (
+        f"🎄 *Turnos para las Fiestas*\n✂️ Valor: *{service_price_fmt}*\n\n📅 ¿Qué día te queda bien?"
+        if holiday_mode
+        else f"✂️ Valor: *{service_price_fmt}*\n\n📅 ¿Qué día te queda bien?"
+    )
     await send_list(
         phone,
-        f"✂️ Valor: *{service_price_fmt}*\n\n📅 ¿Qué día te queda bien?",
+        body_text,
         "Ver días",
         sections,
         tenant.wa_phone_number_id,
@@ -475,6 +528,7 @@ async def _send_date_list(phone: str, service_id: int, service_name: str, servic
         "service_name": service_name,
         "service_price": service_price_fmt,
         "dates": dates_data,
+        "holiday_mode": holiday_mode,
     }
     update_conversation(db, tenant.id, phone, "CHOOSING_DATE", data)
 
@@ -594,8 +648,9 @@ async def _handle_choosing_part_of_day(phone: str, message: str, conv: dict, db:
         service_id = conv["data"].get("service_id")
         service_name = conv["data"].get("service_name")
         service_price = conv["data"].get("service_price", "")
+        holiday_mode = conv["data"].get("holiday_mode", False)
         if service_id:
-            await _send_date_list(phone, service_id, service_name, service_price, db, tenant)
+            await _send_date_list(phone, service_id, service_name, service_price, db, tenant, holiday_mode=holiday_mode)
         return
 
     # Si el usuario tocó otra fecha desde un mensaje anterior, procesar esa fecha
