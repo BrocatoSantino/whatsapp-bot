@@ -1,20 +1,26 @@
 from datetime import date, time, datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 from app.models import Client, Appointment, Service
-from app.services.availability import get_available_slots
+from app.services.availability import get_available_slots, get_effective_slot_duration
 
-def get_or_create_client(db: Session, phone: str, name: str, tenant_id: int) -> Client:
+def get_or_create_client(db: Session, phone: str, name: str, tenant_id: int, commit: bool = True) -> Client:
     """Busca un cliente por teléfono y tenant, lo crea si no existe. Actualiza el nombre si cambió."""
     client = db.query(Client).filter(Client.phone == phone, Client.tenant_id == tenant_id).first()
     if not client:
         client = Client(phone=phone, name=name, tenant_id=tenant_id)
         db.add(client)
-        db.commit()
-        db.refresh(client)
+        if commit:
+            db.commit()
+            db.refresh(client)
+        else:
+            db.flush()
     elif name and client.name != name:
         client.name = name
-        db.commit()
-        db.refresh(client)
+        if commit:
+            db.commit()
+            db.refresh(client)
+        else:
+            db.flush()
     return client
 
 def create_appointment(
@@ -35,7 +41,9 @@ def create_appointment(
         
     # Bloqueo pesimista: lockear el tenant durante esta transacción para evitar "doble reserva"
     from app.models import Tenant
-    db.query(Tenant).filter(Tenant.id == tenant_id).with_for_update().first()
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).with_for_update().first()
+    if not tenant:
+        return None
         
     # Doble chequeo de concurrencia: verificar si el turno sigue disponible
     available_slots = get_available_slots(db, apt_date, service_id, tenant_id, include_past=allow_past)
@@ -44,7 +52,7 @@ def create_appointment(
         return None
         
     # Verificación estricta de solapamiento para evitar cualquier doble reserva concurrente
-    duration = service.duration_minutes or 30
+    duration = get_effective_slot_duration(tenant, apt_date, service)
     apt_start = datetime.combine(apt_date, apt_time)
     apt_end = apt_start + timedelta(minutes=duration)
     
@@ -55,14 +63,14 @@ def create_appointment(
     ).all()
     
     for existing in existing_conflicts:
-        e_dur = existing.service.duration_minutes if existing.service else 30
+        e_dur = get_effective_slot_duration(tenant, apt_date, existing.service, appointment_id=existing.id)
         e_start = datetime.combine(existing.date, existing.time)
         e_end = e_start + timedelta(minutes=e_dur)
         if apt_start < e_end and e_start < apt_end:
             db.rollback()
             return None
         
-    client = get_or_create_client(db, phone, name, tenant_id)
+    client = get_or_create_client(db, phone, name, tenant_id, commit=False)
     
     appointment = Appointment(
         tenant_id=tenant_id,

@@ -18,15 +18,90 @@ def _get_tenant_schedule_rules(tenant: Tenant) -> tuple[list[int], dict]:
     return working_days, overrides
 
 
+def _parse_date_override(raw_override) -> tuple[list[dict], int | None]:
+    """Normaliza una excepción por fecha específica (dict con shifts y/o slot_duration)."""
+    if isinstance(raw_override, dict):
+        raw_shifts = raw_override.get("shifts") or []
+        shifts = raw_shifts if isinstance(raw_shifts, list) else []
+        raw_dur = raw_override.get("slot_duration")
+        try:
+            slot_duration = int(raw_dur) if raw_dur is not None and raw_dur != "" else None
+            if slot_duration is not None and slot_duration < 5:
+                slot_duration = None
+        except (ValueError, TypeError):
+            slot_duration = None
+        return shifts, slot_duration
+    if isinstance(raw_override, list):
+        return raw_override, None
+    return [], None
+
+
 def _is_weekday_open(target_date: date, working_days: list[int], overrides: dict) -> bool:
     """Indica si el día de la semana corresponde a un día de atención del tenant."""
     day_str = str(target_date.weekday())
     is_working_day = target_date.weekday() in working_days
     has_override = day_str in overrides
 
-    if has_override and overrides[day_str]:
+    if has_override and isinstance(overrides[day_str], list) and overrides[day_str]:
         return len(overrides[day_str]) > 0
     return is_working_day
+
+
+def _is_date_open(target_date: date, working_days: list[int], overrides: dict) -> bool:
+    """Indica si una fecha puntual está abierta (prioriza excepción por fecha sobre día de semana)."""
+    date_str = target_date.isoformat()
+    if date_str in overrides:
+        date_shifts, _ = _parse_date_override(overrides[date_str])
+        if date_shifts:
+            return True
+    return _is_weekday_open(target_date, working_days, overrides)
+
+
+def _get_preserved_durations(raw_override) -> dict[str, int]:
+    """Devuelve duraciones preservadas por ID de turno previo al cambio de duración de esa fecha."""
+    if not isinstance(raw_override, dict):
+        return {}
+    raw_preserved = raw_override.get("preserved_durations")
+    if not isinstance(raw_preserved, dict):
+        return {}
+    preserved = {}
+    for k, v in raw_preserved.items():
+        try:
+            dur = int(v)
+            if dur >= 5:
+                preserved[str(k)] = dur
+        except (ValueError, TypeError):
+            continue
+    return preserved
+
+
+def get_effective_slot_duration(
+    tenant: Tenant,
+    target_date: date,
+    service: Service | None = None,
+    appointment_id: int | None = None,
+) -> int:
+    """Devuelve la duración efectiva del turno para esa fecha, priorizando excepciones por fecha
+    y respetando la duración original de turnos previos al cambio."""
+    try:
+        overrides = json.loads(tenant.day_overrides or '{}')
+    except (json.JSONDecodeError, TypeError):
+        overrides = {}
+
+    date_str = target_date.isoformat()
+    if date_str in overrides:
+        raw_override = overrides[date_str]
+        if appointment_id is not None:
+            preserved = _get_preserved_durations(raw_override)
+            if str(appointment_id) in preserved:
+                return preserved[str(appointment_id)]
+        _, date_slot_duration = _parse_date_override(raw_override)
+        if date_slot_duration is not None:
+            return date_slot_duration
+
+    if service and service.duration_minutes:
+        return service.duration_minutes
+    return tenant.slot_duration_minutes or 45
 
 
 def get_available_dates(db: Session, tenant_id: int, days_ahead: int = 7) -> list[date]:
@@ -44,7 +119,7 @@ def get_available_dates(db: Session, tenant_id: int, days_ahead: int = 7) -> lis
     current_date = datetime.now(ar_tz).date()
     
     while len(available_dates) < days_ahead:
-        if _is_weekday_open(current_date, working_days, overrides):
+        if _is_date_open(current_date, working_days, overrides):
             # Check if there is a full day block
             full_block = db.query(BlockedTime).filter(
                 BlockedTime.tenant_id == tenant_id,
@@ -87,7 +162,7 @@ def get_specific_available_dates(db: Session, tenant_id: int, candidate_dates: l
     return [
         d
         for d in upcoming_dates
-        if _is_weekday_open(d, working_days, overrides) and d not in blocked_dates
+        if _is_date_open(d, working_days, overrides) and d not in blocked_dates
     ]
 
 def get_available_slots(db: Session, target_date: date, service_id: int, tenant_id: int, include_past: bool = False) -> list[time]:
@@ -114,17 +189,28 @@ def get_available_slots(db: Session, target_date: date, service_id: int, tenant_
     if full_block:
         return []
 
-    duration = service.duration_minutes
-    slot_duration_minutes = tenant.slot_duration_minutes or 45
-    step_minutes = max(duration, slot_duration_minutes)
-    
+    date_str = target_date.isoformat()
     day_str = str(target_date.weekday())
     try:
         overrides = json.loads(tenant.day_overrides or '{}')
     except (json.JSONDecodeError, TypeError):
         overrides = {}
-        
-    if day_str in overrides and overrides[day_str]:
+
+    raw_date_override = overrides.get(date_str)
+    date_shifts, date_slot_duration = _parse_date_override(raw_date_override)
+    preserved_durations = _get_preserved_durations(raw_date_override)
+
+    slot_duration_minutes = tenant.slot_duration_minutes or 45
+    if date_slot_duration is not None:
+        duration = date_slot_duration
+        step_minutes = date_slot_duration
+    else:
+        duration = service.duration_minutes
+        step_minutes = max(duration, slot_duration_minutes)
+
+    if date_shifts:
+        business_shifts = date_shifts
+    elif day_str in overrides and isinstance(overrides[day_str], list) and overrides[day_str]:
         business_shifts = overrides[day_str]
     else:
         try:
@@ -176,8 +262,13 @@ def get_available_slots(db: Session, target_date: date, service_id: int, tenant_
     ).all()
     
     for apt in appointments:
-        apt_service = db.query(Service).filter(Service.id == apt.service_id).first()
-        apt_duration = apt_service.duration_minutes if apt_service else slot_duration_minutes
+        if str(apt.id) in preserved_durations:
+            apt_duration = preserved_durations[str(apt.id)]
+        elif date_slot_duration is not None:
+            apt_duration = date_slot_duration
+        else:
+            apt_service = db.query(Service).filter(Service.id == apt.service_id).first()
+            apt_duration = apt_service.duration_minutes if apt_service else slot_duration_minutes
         apt_start = datetime.combine(target_date, apt.time)
         apt_end = apt_start + timedelta(minutes=apt_duration)
         busy_intervals.append((apt_start, apt_end))
@@ -190,8 +281,11 @@ def get_available_slots(db: Session, target_date: date, service_id: int, tenant_
         RecurringAppointment.active == True
     ).all()
     for rec in recurring:
-        rec_service = db.query(Service).filter(Service.id == rec.service_id).first()
-        rec_duration = rec_service.duration_minutes if rec_service else slot_duration_minutes
+        if date_slot_duration is not None:
+            rec_duration = date_slot_duration
+        else:
+            rec_service = db.query(Service).filter(Service.id == rec.service_id).first()
+            rec_duration = rec_service.duration_minutes if rec_service else slot_duration_minutes
         rec_start = datetime.combine(target_date, rec.time)
         rec_end = rec_start + timedelta(minutes=rec_duration)
         busy_intervals.append((rec_start, rec_end))

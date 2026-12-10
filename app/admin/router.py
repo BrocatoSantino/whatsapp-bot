@@ -599,9 +599,90 @@ async def update_horarios(
         json.loads(working_days)
         json.loads(business_shifts)
         raw_overrides = json.loads(day_overrides)
-        # Limpiar overrides que tengan listas vacías para no deshabilitar el día por error
-        clean_overrides = {k: v for k, v in raw_overrides.items() if v and len(v) > 0}
-        
+        try:
+            prev_overrides = json.loads(tenant.day_overrides or "{}")
+            if not isinstance(prev_overrides, dict):
+                prev_overrides = {}
+        except (json.JSONDecodeError, TypeError):
+            prev_overrides = {}
+
+        clean_overrides = {}
+
+        def _sanitize_shifts(raw_list):
+            if not isinstance(raw_list, list):
+                return []
+            valid = []
+            for item in raw_list:
+                if isinstance(item, dict) and item.get("start") and item.get("end"):
+                    valid.append({"start": str(item["start"]), "end": str(item["end"])})
+            return valid
+
+        if isinstance(raw_overrides, dict):
+            for key, value in raw_overrides.items():
+                if key in {"0", "1", "2", "3", "4", "5", "6"}:
+                    shifts = _sanitize_shifts(value)
+                    if shifts:
+                        clean_overrides[key] = shifts
+                else:
+                    try:
+                        target_d = datetime.strptime(key, "%Y-%m-%d").date()
+                    except ValueError:
+                        continue
+
+                    entry = None
+                    if isinstance(value, dict):
+                        shifts = _sanitize_shifts(value.get("shifts"))
+                        raw_dur = value.get("slot_duration")
+                        parsed_dur = None
+                        if raw_dur not in (None, ""):
+                            try:
+                                dur_val = int(raw_dur)
+                                if dur_val >= 5:
+                                    parsed_dur = dur_val
+                            except (ValueError, TypeError):
+                                parsed_dur = None
+                        if shifts or parsed_dur is not None:
+                            entry = {"shifts": shifts}
+                            if parsed_dur is not None:
+                                entry["slot_duration"] = parsed_dur
+                    elif isinstance(value, list):
+                        shifts = _sanitize_shifts(value)
+                        if shifts:
+                            entry = {"shifts": shifts}
+
+                    if entry is not None:
+                        prev_entry = prev_overrides.get(key)
+                        prev_dur = (
+                            int(prev_entry["slot_duration"])
+                            if isinstance(prev_entry, dict) and prev_entry.get("slot_duration")
+                            else (tenant.slot_duration_minutes or 45)
+                        )
+                        new_dur = entry.get("slot_duration") or (slot_duration if slot_duration >= 5 else prev_dur)
+
+                        preserved = (
+                            dict(prev_entry.get("preserved_durations") or {})
+                            if isinstance(prev_entry, dict)
+                            else {}
+                        )
+                        if new_dur != prev_dur:
+                            existing_apts = db.query(Appointment).filter(
+                                Appointment.tenant_id == tenant.id,
+                                Appointment.date == target_d,
+                                Appointment.status.in_(["confirmed", "pending", "completed"]),
+                            ).all()
+                            for apt in existing_apts:
+                                apt_key = str(apt.id)
+                                if apt_key not in preserved:
+                                    if isinstance(prev_entry, dict) and prev_entry.get("slot_duration"):
+                                        preserved[apt_key] = int(prev_entry["slot_duration"])
+                                    elif apt.service and apt.service.duration_minutes:
+                                        preserved[apt_key] = apt.service.duration_minutes
+                                    else:
+                                        preserved[apt_key] = prev_dur
+                        if preserved:
+                            entry["preserved_durations"] = preserved
+                        clean_overrides[key] = entry
+
         tenant.working_days = working_days
         tenant.business_shifts = business_shifts
         tenant.day_overrides = json.dumps(clean_overrides)

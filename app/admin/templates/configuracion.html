@@ -91,6 +91,45 @@
                     <button type="button" class="btn-dashed" style="margin-top: 1rem; color: var(--danger); border-color: rgba(239, 68, 68, 0.3);" onclick="clearOverrideDay()">Eliminar excepciones de este día</button>
                 </div>
             </div>
+
+            <div style="margin-top: 2.5rem; margin-bottom: 1.5rem; border-top: 1px solid var(--border); padding-top: 2rem;">
+                <h3 class="config-header" style="font-size: 1.1rem; margin-bottom: 1rem; border: none; padding: 0;">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
+                    Horarios y Duración por Fecha Específica
+                </h3>
+                <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 1.5rem;">Personalizá los horarios y/o la duración de cada turno para una fecha puntual (ej: 24/12 o 31/12). Los turnos ya agendados se conservan.</p>
+
+                <div class="form-group">
+                    <label class="form-label form-label-sm">Elegir fecha</label>
+                    <input type="date" id="specific_date_selector" class="form-input" style="max-width: 250px;" onchange="loadSpecificDateOverride()">
+                </div>
+
+                <div id="specificDateContainer" style="display: none; background: rgba(255,255,255,0.02); padding: 1.5rem; border-radius: 12px; border: 1px solid var(--border); margin-bottom: 1.25rem;">
+                    <div class="form-group" style="margin-bottom: 1.25rem;">
+                        <label class="form-label form-label-sm">Duración de cada turno para esta fecha</label>
+                        <select id="specific_date_duration" class="form-input" style="max-width: 250px;" onchange="saveCurrentSpecificDate()">
+                            <option value="">Usar duración habitual ({{ slot_duration }} min)</option>
+                            <option value="15">15 minutos</option>
+                            <option value="20">20 minutos</option>
+                            <option value="30">30 minutos</option>
+                            <option value="40">40 minutos</option>
+                            <option value="45">45 minutos</option>
+                            <option value="50">50 minutos</option>
+                            <option value="60">60 minutos (1 hora)</option>
+                            <option value="90">90 minutos (1.5 horas)</option>
+                            <option value="120">120 minutos (2 horas)</option>
+                        </select>
+                    </div>
+
+                    <label class="form-label form-label-sm">Franjas horarias para esta fecha (opcional)</label>
+                    <p style="font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 0.75rem;">Si no agregás franjas acá, se usan las franjas habituales de ese día.</p>
+                    <div id="specific_date_shifts_list"></div>
+                    <button type="button" class="btn-dashed" onclick="addSpecificDateShift()">+ Agregar Franja Horaria para esta fecha</button>
+                    <button type="button" class="btn-dashed" style="margin-top: 1rem; color: var(--danger); border-color: rgba(239, 68, 68, 0.3);" onclick="clearSpecificDateOverride()">Eliminar excepción de esta fecha</button>
+                </div>
+
+                <div id="configured_specific_dates_list"></div>
+            </div>
             
             <input type="hidden" name="day_overrides" id="day_overrides_input">
             <input type="hidden" name="business_shifts" id="business_shifts_input">
@@ -201,7 +240,8 @@
         container.style.display = 'block';
         list.innerHTML = ''; // Clear current
         
-        const shifts = dayOverrides[dayStr] || [];
+        const rawShifts = dayOverrides[dayStr];
+        const shifts = Array.isArray(rawShifts) ? rawShifts : [];
         shifts.forEach(shift => {
             const div = document.createElement('div');
             div.className = 'shift-row override-shift-row';
@@ -296,10 +336,169 @@
         if(document.getElementById('override_day_selector').value) {
             saveCurrentOverrides();
         }
+        if(document.getElementById('specific_date_selector').value) {
+            saveCurrentSpecificDate();
+        }
         document.getElementById('day_overrides_input').value = JSON.stringify(dayOverrides);
         
         document.getElementById('horariosForm').submit();
     }
+
+    // Specific Date Overrides Logic (YYYY-MM-DD)
+    function isSpecificDateKey(key) {
+        return /^\d{4}-\d{2}-\d{2}$/.test(key);
+    }
+
+    function formatDisplayDate(isoDate) {
+        const parts = isoDate.split('-');
+        if (parts.length !== 3) return isoDate;
+        return `${parts[2]}/${parts[1]}/${parts[0]}`;
+    }
+
+    function createSpecificShiftRow(startVal = '09:00', endVal = '13:00') {
+        const div = document.createElement('div');
+        div.className = 'shift-row specific-shift-row';
+        div.innerHTML = `
+            <div style="flex: 1;">
+                <label class="form-label form-label-sm">Inicio</label>
+                <input type="time" class="shift-start form-input" value="${startVal}" required onchange="saveCurrentSpecificDate()">
+            </div>
+            <div style="flex: 1;">
+                <label class="form-label form-label-sm">Fin</label>
+                <input type="time" class="shift-end form-input" value="${endVal}" required onchange="saveCurrentSpecificDate()">
+            </div>
+            <button type="button" class="shift-delete-btn" onclick="this.parentElement.remove(); saveCurrentSpecificDate()">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+            </button>
+        `;
+        return div;
+    }
+
+    function loadSpecificDateOverride() {
+        const dateStr = document.getElementById('specific_date_selector').value;
+        const container = document.getElementById('specificDateContainer');
+        const list = document.getElementById('specific_date_shifts_list');
+        const durationSelect = document.getElementById('specific_date_duration');
+
+        if (!dateStr) {
+            container.style.display = 'none';
+            return;
+        }
+
+        container.style.display = 'block';
+        list.innerHTML = '';
+
+        const entry = dayOverrides[dateStr];
+        let shifts = [];
+        let slotDur = '';
+        if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+            shifts = Array.isArray(entry.shifts) ? entry.shifts : [];
+            slotDur = entry.slot_duration ? String(entry.slot_duration) : '';
+        } else if (Array.isArray(entry)) {
+            shifts = entry;
+        }
+
+        durationSelect.value = slotDur;
+        shifts.forEach(shift => {
+            list.appendChild(createSpecificShiftRow(shift.start, shift.end));
+        });
+    }
+
+    function addSpecificDateShift() {
+        const list = document.getElementById('specific_date_shifts_list');
+        list.appendChild(createSpecificShiftRow('09:00', '18:00'));
+        saveCurrentSpecificDate();
+    }
+
+    function saveCurrentSpecificDate() {
+        const dateStr = document.getElementById('specific_date_selector').value;
+        if (!dateStr) return;
+
+        const durationVal = document.getElementById('specific_date_duration').value;
+        const shifts = [];
+        document.querySelectorAll('#specific_date_shifts_list .specific-shift-row').forEach(row => {
+            const start = row.querySelector('.shift-start').value;
+            const end = row.querySelector('.shift-end').value;
+            if (start && end) {
+                shifts.push({ start, end });
+            }
+        });
+
+        const parsedDur = durationVal ? parseInt(durationVal, 10) : null;
+        if (shifts.length > 0 || (parsedDur && parsedDur >= 5)) {
+            const entry = { shifts };
+            if (parsedDur && parsedDur >= 5) {
+                entry.slot_duration = parsedDur;
+            }
+            dayOverrides[dateStr] = entry;
+        } else {
+            delete dayOverrides[dateStr];
+        }
+
+        renderConfiguredSpecificDates();
+    }
+
+    function clearSpecificDateOverride(targetDateStr = null) {
+        const selector = document.getElementById('specific_date_selector');
+        const dateStr = targetDateStr || selector.value;
+        if (!dateStr) return;
+
+        delete dayOverrides[dateStr];
+        if (selector.value === dateStr) {
+            selector.value = '';
+            document.getElementById('specificDateContainer').style.display = 'none';
+        }
+        renderConfiguredSpecificDates();
+    }
+
+    function editSpecificDateOverride(dateStr) {
+        const selector = document.getElementById('specific_date_selector');
+        selector.value = dateStr;
+        loadSpecificDateOverride();
+        selector.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+
+    function renderConfiguredSpecificDates() {
+        const container = document.getElementById('configured_specific_dates_list');
+        if (!container) return;
+
+        const dateKeys = Object.keys(dayOverrides).filter(isSpecificDateKey).sort();
+        if (dateKeys.length === 0) {
+            container.innerHTML = '';
+            return;
+        }
+
+        container.innerHTML = '';
+        dateKeys.forEach(dateKey => {
+            const entry = dayOverrides[dateKey];
+            const shifts = (entry && typeof entry === 'object' && !Array.isArray(entry))
+                ? (entry.shifts || [])
+                : (Array.isArray(entry) ? entry : []);
+            const slotDur = (entry && typeof entry === 'object' && !Array.isArray(entry) && entry.slot_duration)
+                ? `${entry.slot_duration} min`
+                : 'Duración habitual';
+            const shiftsText = shifts.length > 0
+                ? shifts.map(s => `${s.start} a ${s.end}`).join(', ')
+                : 'Franjas habituales';
+
+            const card = document.createElement('div');
+            card.className = 'blocked-card';
+            card.style.marginBottom = '0.75rem';
+            card.innerHTML = `
+                <div style="cursor: pointer;" onclick="editSpecificDateOverride('${dateKey}')">
+                    <h4 style="margin-bottom: 0.25rem;">${formatDisplayDate(dateKey)} · ${slotDur}</h4>
+                    <p style="font-size: 0.85rem; color: var(--text-secondary);">${shiftsText}</p>
+                </div>
+                <div style="display: flex; gap: 0.5rem;">
+                    <button type="button" class="btn-outline" style="padding: 0.45rem 0.8rem; font-size: 0.8rem;" onclick="editSpecificDateOverride('${dateKey}')">Editar</button>
+                    <button type="button" class="btn btn-danger" style="padding: 0.45rem 0.8rem; font-size: 0.8rem;" onclick="clearSpecificDateOverride('${dateKey}')">Eliminar</button>
+                </div>
+            `;
+            container.appendChild(card);
+        });
+    }
+
+    renderConfiguredSpecificDates();
 
 
 </script>

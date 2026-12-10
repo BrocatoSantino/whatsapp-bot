@@ -7,8 +7,13 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
-from app.models import BlockedTime, Service, Tenant
-from app.services.availability import get_available_dates, get_specific_available_dates
+from app.models import Appointment, BlockedTime, Client, Service, Tenant
+from app.services.appointment import create_appointment, get_appointments_by_date
+from app.services.availability import (
+    get_available_dates,
+    get_available_slots,
+    get_specific_available_dates,
+)
 from app.whatsapp import conversation
 
 
@@ -234,3 +239,232 @@ def test_holiday_booking_flow_with_multiple_services_and_back_button(
         "date_2026-12-31",
         "cancel_flow",
     ]
+
+
+def test_specific_date_override_slot_duration_and_shifts(db_session, sample_tenant, monkeypatch):
+    import json
+
+    _freeze_availability_date(monkeypatch, date(2026, 12, 10))
+    sample_tenant.slot_duration_minutes = 45
+    sample_tenant.business_shifts = json.dumps([{"start": "09:00", "end": "12:00"}])
+    sample_tenant.day_overrides = json.dumps({
+        "2026-12-24": {"shifts": [{"start": "09:00", "end": "11:00"}], "slot_duration": 30},
+        "2026-12-31": {"shifts": [], "slot_duration": 30},
+    })
+    db_session.commit()
+
+    srv = Service(
+        tenant_id=sample_tenant.id,
+        name="Corte",
+        duration_minutes=45,
+        price=10000,
+        active=True,
+    )
+    db_session.add(srv)
+    db_session.commit()
+    db_session.refresh(srv)
+
+    # Día normal (17/12): mantiene 45 min
+    slots_normal = get_available_slots(db_session, date(2026, 12, 17), srv.id, sample_tenant.id)
+    assert slots_normal == [time(9, 0), time(9, 45), time(10, 30), time(11, 15)]
+
+    # 24/12: franja 09:00-11:00 con turnos cada 30 min
+    slots_24 = get_available_slots(db_session, date(2026, 12, 24), srv.id, sample_tenant.id)
+    assert slots_24 == [time(9, 0), time(9, 30), time(10, 0), time(10, 30)]
+
+    # 31/12: franjas habituales (09:00-12:00) con turnos cada 30 min
+    slots_31 = get_available_slots(db_session, date(2026, 12, 31), srv.id, sample_tenant.id)
+    assert slots_31 == [
+        time(9, 0),
+        time(9, 30),
+        time(10, 0),
+        time(10, 30),
+        time(11, 0),
+        time(11, 30),
+    ]
+
+
+def test_specific_date_override_safe_with_existing_appointments(db_session, sample_tenant, monkeypatch):
+    import json
+
+    _freeze_availability_date(monkeypatch, date(2026, 12, 10))
+    sample_tenant.slot_duration_minutes = 45
+    sample_tenant.business_shifts = json.dumps([{"start": "09:00", "end": "21:00"}])
+    db_session.commit()
+
+    srv = Service(
+        tenant_id=sample_tenant.id,
+        name="Corte",
+        duration_minutes=45,
+        price=10000,
+        active=True,
+    )
+    client = Client(tenant_id=sample_tenant.id, phone="5491100001111", name="Carlos")
+    db_session.add_all([srv, client])
+    db_session.commit()
+    db_session.refresh(srv)
+    db_session.refresh(client)
+
+    # Ya tenía turnos sacados con el esquema anterior de 45 min (10:00, 10:45 y uno tarde a las 20:00)
+    db_session.add_all([
+        Appointment(tenant_id=sample_tenant.id, client_id=client.id, service_id=srv.id, date=date(2026, 12, 24), time=time(10, 0), status="confirmed"),
+        Appointment(tenant_id=sample_tenant.id, client_id=client.id, service_id=srv.id, date=date(2026, 12, 24), time=time(10, 45), status="confirmed"),
+        Appointment(tenant_id=sample_tenant.id, client_id=client.id, service_id=srv.id, date=date(2026, 12, 24), time=time(20, 0), status="confirmed"),
+    ])
+    db_session.commit()
+
+    # El dueño cambia el 24/12 a 09:00-13:00 cada 30 min
+    sample_tenant.day_overrides = json.dumps({
+        "2026-12-24": {"shifts": [{"start": "09:00", "end": "13:00"}], "slot_duration": 30},
+    })
+    db_session.commit()
+
+    slots = get_available_slots(db_session, date(2026, 12, 24), srv.id, sample_tenant.id)
+    assert slots == [
+        time(9, 0),
+        time(9, 30),
+        # 10:00 ocupado, 10:30 no entra antes de las 10:45, 10:45 ocupado -> sigue 11:15
+        time(11, 15),
+        time(11, 45),
+        time(12, 15),
+    ]
+
+    # Reservar 09:30 (justo antes del de 10:00) y consecutivos de 30 min (11:15 y 11:45) debe funcionar
+    apt_0930 = create_appointment(db_session, "5491100002222", "Ana", srv.id, date(2026, 12, 24), time(9, 30), sample_tenant.id)
+    apt_1115 = create_appointment(db_session, "5491100003333", "Luis", srv.id, date(2026, 12, 24), time(11, 15), sample_tenant.id)
+    apt_1145 = create_appointment(db_session, "5491100004444", "Sofi", srv.id, date(2026, 12, 24), time(11, 45), sample_tenant.id)
+    assert apt_0930 is not None
+    assert apt_1115 is not None
+    assert apt_1145 is not None
+
+    # El turno previo de las 20:00 sigue existiendo intacto en la agenda del día
+    all_day_apts = get_appointments_by_date(db_session, date(2026, 12, 24), sample_tenant.id)
+    assert time(20, 0) in [a.time for a in all_day_apts]
+
+
+def test_specific_date_opens_normally_closed_weekday(db_session, sample_tenant, monkeypatch):
+    import json
+
+    _freeze_availability_date(monkeypatch, date(2026, 12, 18))
+    # Domingo (6) cerrado habitualmente, pero abierto especialmente el domingo 20/12
+    sample_tenant.working_days = json.dumps([0, 1, 2, 3, 4, 5])
+    sample_tenant.day_overrides = json.dumps({
+        "2026-12-20": {"shifts": [{"start": "10:00", "end": "14:00"}], "slot_duration": 30},
+    })
+    db_session.commit()
+
+    dates = get_available_dates(db_session, sample_tenant.id, days_ahead=5)
+    assert date(2026, 12, 20) in dates
+
+
+def test_admin_configuracion_saves_and_renders_specific_date_overrides(db_session, sample_tenant):
+    import json
+    from fastapi.testclient import TestClient
+    from app.admin.router import get_admin_session, get_db, verify_csrf
+    from app.main import app
+
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[get_admin_session] = lambda: sample_tenant
+    app.dependency_overrides[verify_csrf] = lambda: None
+    try:
+        client = TestClient(app)
+        payload = {
+            "0": [{"start": "09:00", "end": "13:00"}],
+            "2026-12-24": {"shifts": [{"start": "09:00", "end": "18:00"}], "slot_duration": 30},
+            "2026-12-31": {"shifts": [], "slot_duration": 30},
+            "2026-12-25": {"shifts": []},  # vacía -> debe limpiarse
+            "invalida": {"shifts": [{"start": "10:00", "end": "12:00"}]},  # clave inválida -> debe ignorarse
+        }
+        res = client.post(
+            "/admin/configuracion/horarios",
+            data={
+                "working_days": "[0, 1, 2, 3, 4, 5]",
+                "business_shifts": json.dumps([{"start": "09:30", "end": "20:00"}]),
+                "day_overrides": json.dumps(payload),
+                "slot_duration": "45",
+            },
+            follow_redirects=False,
+        )
+        assert res.status_code == 303
+
+        db_session.refresh(sample_tenant)
+        saved = json.loads(sample_tenant.day_overrides)
+        assert saved == {
+            "0": [{"start": "09:00", "end": "13:00"}],
+            "2026-12-24": {"shifts": [{"start": "09:00", "end": "18:00"}], "slot_duration": 30},
+            "2026-12-31": {"shifts": [], "slot_duration": 30},
+        }
+        assert sample_tenant.slot_duration_minutes == 45
+
+        page = client.get("/admin/configuracion")
+        assert page.status_code == 200
+        assert "Horarios y Duración por Fecha Específica" in page.text
+        assert "2026-12-24" in page.text
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_preserved_durations_prevents_overbooking_when_shortening_slots(db_session, sample_tenant, monkeypatch):
+    import json
+    from fastapi.testclient import TestClient
+    from app.admin.router import get_admin_session, get_db, verify_csrf
+    from app.main import app
+
+    _freeze_availability_date(monkeypatch, date(2026, 12, 10))
+    sample_tenant.slot_duration_minutes = 45
+    sample_tenant.business_shifts = json.dumps([{"start": "09:00", "end": "13:00"}])
+    db_session.commit()
+
+    srv = Service(
+        tenant_id=sample_tenant.id,
+        name="Corte",
+        duration_minutes=45,
+        price=10000,
+        active=True,
+    )
+    db_session.add(srv)
+    db_session.commit()
+    db_session.refresh(srv)
+
+    # Cliente previo sacó 09:45 cuando duraba 45 min (09:45 -> 10:30)
+    prior = create_appointment(db_session, "5491100009999", "Previo", srv.id, date(2026, 12, 24), time(9, 45), sample_tenant.id)
+    assert prior is not None
+
+    # Ahora desde el panel cambian el 24/12 a turnos de 30 min
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[get_admin_session] = lambda: sample_tenant
+    app.dependency_overrides[verify_csrf] = lambda: None
+    try:
+        client = TestClient(app)
+        res = client.post(
+            "/admin/configuracion/horarios",
+            data={
+                "working_days": "[0, 1, 2, 3, 4, 5]",
+                "business_shifts": json.dumps([{"start": "09:00", "end": "13:00"}]),
+                "day_overrides": json.dumps({
+                    "2026-12-24": {"shifts": [{"start": "09:00", "end": "13:00"}], "slot_duration": 30},
+                }),
+                "slot_duration": "45",
+            },
+            follow_redirects=False,
+        )
+        assert res.status_code == 303
+    finally:
+        app.dependency_overrides.clear()
+
+    db_session.refresh(sample_tenant)
+    slots = get_available_slots(db_session, date(2026, 12, 24), srv.id, sample_tenant.id)
+    # 10:15 NO debe ofrecerse porque el turno previo de las 09:45 dura hasta las 10:30
+    assert time(10, 15) not in slots
+    assert slots == [time(9, 0), time(10, 30), time(11, 0), time(11, 30), time(12, 0), time(12, 30)]
+
+    # Intentar forzar 10:15 debe fallar (cero sobre turnos)
+    assert create_appointment(db_session, "5491100008888", "Choque", srv.id, date(2026, 12, 24), time(10, 15), sample_tenant.id) is None
+
+    # Reservar 10:30 y luego 11:00 (cliente nuevo) debe funcionar cada 30 min
+    a1 = create_appointment(db_session, "5491100007777", "Nuevo1", srv.id, date(2026, 12, 24), time(10, 30), sample_tenant.id)
+    a2 = create_appointment(db_session, "5491100006666", "Nuevo2", srv.id, date(2026, 12, 24), time(11, 0), sample_tenant.id)
+    assert a1 is not None
+    assert a2 is not None
+    # Intentar doble reserva exacta de 10:30 debe fallar
+    assert create_appointment(db_session, "5491100005555", "Duplicado", srv.id, date(2026, 12, 24), time(10, 30), sample_tenant.id) is None
