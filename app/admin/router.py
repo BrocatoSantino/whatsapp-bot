@@ -318,11 +318,11 @@ async def dashboard(
     raw_appointments = get_appointments_by_date(db, target_date, tenant.id)
         
     # Auto-crear turnos de reglas recurrentes para este día
-    recurring_rules = db.query(RecurringAppointment).filter(
+    all_recurring_rules = db.query(RecurringAppointment).filter(
         RecurringAppointment.tenant_id == tenant.id,
-        RecurringAppointment.day_of_week == target_date.weekday(),
         RecurringAppointment.active == True
     ).all()
+    recurring_rules = [r for r in all_recurring_rules if r.day_of_week == target_date.weekday()]
     
     for rule in recurring_rules:
         # Verificar si ya existe un appointment para esta regla en esta fecha
@@ -376,17 +376,39 @@ async def dashboard(
     is_today = target_date == datetime.now(ar_tz).date()
     fecha_format = f"{DIAS[target_date.weekday()]} {target_date.day} de {MESES[target_date.month - 1]} {target_date.year}"
 
+    from collections import defaultdict
+    today_date = datetime.now(ar_tz).date()
+    week_end_date = today_date + timedelta(days=6)
+
+    week_appts_rows = db.query(Appointment.date, Appointment.time).filter(
+        Appointment.tenant_id == tenant.id,
+        Appointment.date >= today_date,
+        Appointment.date <= week_end_date,
+        Appointment.status.in_(['confirmed', 'pending', 'completed'])
+    ).all()
+
+    appts_times_by_date = defaultdict(list)
+    for apt_date, apt_time in week_appts_rows:
+        appts_times_by_date[apt_date].append(apt_time)
+
+    recurring_times_by_weekday = defaultdict(set)
+    for rule in all_recurring_rules:
+        recurring_times_by_weekday[rule.day_of_week].add(rule.time)
+
     week_dates = []
     # Generamos 7 días a partir de hoy (hoy y 6 días siguientes)
-    today_date = datetime.now(ar_tz).date()
     for i in range(7):
         d = today_date + timedelta(days=i)
+        day_times = appts_times_by_date[d]
+        unmaterialized_recurring = recurring_times_by_weekday[d.weekday()] - set(day_times)
+        turnos_count = len(day_times) + len(unmaterialized_recurring)
         week_dates.append({
             "date_str": d.strftime('%Y-%m-%d'),
             "day_name": DIAS[d.weekday()][:3],
             "day_number": d.day,
             "is_today": d == today_date,
-            "is_target": d == target_date
+            "is_target": d == target_date,
+            "turnos_count": turnos_count
         })
 
     services = db.query(Service).filter(Service.tenant_id == tenant.id, Service.active == True).all()

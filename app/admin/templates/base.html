@@ -61,8 +61,24 @@
         :root.light-mode .day-bubble, :root.light-mode .day-circle {
             background: #f1f5f9;
         }
+        :root.light-mode .day-slot:hover .day-bubble:not(.active) {
+            background: #e2e8f0;
+        }
         :root.light-mode .day-bubble.active, :root.light-mode .day-circle.active {
             background: var(--text-primary);
+        }
+        :root.light-mode .day-turnos-count {
+            background: #f1f5f9;
+            border-color: #e2e8f0;
+        }
+        :root.light-mode .day-turnos-count.is-empty {
+            background: transparent;
+            border-color: transparent;
+        }
+        :root.light-mode .day-slot.active .day-turnos-count {
+            background: #e2e8f0;
+            border-color: #cbd5e1;
+            color: var(--text-primary);
         }
         :root.light-mode .timeline-item.status-completed .timeline-dot, :root.light-mode .timeline-item.status-pending .timeline-dot, :root.light-mode .timeline-item.status-confirmed .timeline-dot {
             box-shadow: 0 0 0 4px #ffffff;
@@ -163,16 +179,21 @@
 
         /* Agenda styles... */
         .week-slider-container { margin-bottom: 1.5rem; }
-        .week-slider { display: flex; gap: 0.75rem; overflow-x: auto; padding-bottom: 0.5rem; -ms-overflow-style: none; scrollbar-width: none; }
+        .week-slider { display: flex; align-items: flex-start; gap: 0.75rem; overflow-x: auto; padding-top: 8px; padding-bottom: 0.5rem; -ms-overflow-style: none; scrollbar-width: none; }
         .week-slider::-webkit-scrollbar { display: none; }
-        .day-bubble { display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 64px; height: 75px; border-radius: 16px; background: rgba(255,255,255,0.03); border: 1px solid var(--border); cursor: pointer; transition: all 0.2s ease; position: relative; text-decoration: none; color: var(--text-secondary); }
+        .day-slot { display: flex; flex-direction: column; align-items: center; gap: 0.4rem; min-width: 64px; text-decoration: none; color: inherit; flex-shrink: 0; cursor: pointer; }
+        .day-slot:link, .day-slot:visited { text-decoration: none; color: inherit; }
+        .day-bubble { display: flex; flex-direction: column; align-items: center; justify-content: center; width: 64px; min-width: 64px; height: 75px; border-radius: 16px; background: rgba(255,255,255,0.03); border: 1px solid var(--border); cursor: pointer; transition: all 0.2s ease; position: relative; text-decoration: none; color: var(--text-secondary); }
         .day-bubble:link, .day-bubble:visited { color: var(--text-secondary); text-decoration: none; }
         .day-bubble.calendar-btn { background: rgba(255,255,255,0.08); border-color: rgba(255,255,255,0.15); }
-        .day-bubble:hover:not(.active) { background: rgba(255,255,255,0.06); }
+        .day-bubble:hover:not(.active), .day-slot:hover .day-bubble:not(.active) { background: rgba(255,255,255,0.06); }
         .day-bubble.active, .day-bubble.active:link, .day-bubble.active:visited { background: var(--text-primary); color: var(--bg-primary); }
         .day-name { font-size: 0.75rem; font-weight: 500; margin-bottom: 2px; text-transform: uppercase; }
         .day-number { font-size: 1.35rem; font-weight: 700; line-height: 1; }
         .day-bubble.active .day-name, .day-bubble.active .day-number { color: var(--bg-primary); }
+        .day-turnos-count { font-size: 0.66rem; font-weight: 600; line-height: 1.2; color: var(--text-secondary); white-space: nowrap; letter-spacing: -0.01em; padding: 2px 6px; border-radius: 999px; background: rgba(255,255,255,0.04); border: 1px solid var(--border); transition: all 0.2s ease; }
+        .day-turnos-count.is-empty { opacity: 0.45; background: transparent; border-color: transparent; }
+        .day-slot.active .day-turnos-count { color: var(--text-primary); background: rgba(255,255,255,0.1); border-color: rgba(255,255,255,0.18); opacity: 1; }
         .badge-today { position: absolute; top: -6px; background: var(--info); color: white; font-size: 0.55rem; padding: 2px 6px; border-radius: 10px; font-weight: bold; border: 2px solid var(--bg-primary); }
         .bento-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
         @media (max-width: 480px) {

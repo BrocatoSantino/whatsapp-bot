@@ -7,16 +7,23 @@
 <div class="fade-in">
     <div class="week-slider-container">
         <div class="week-slider">
-            <label class="day-bubble calendar-btn">
-                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
-                <input type="date" value="{{ target_date.strftime('%Y-%m-%d') }}" onchange="window.location.href='?fecha=' + this.value" onclick="try { this.showPicker(); } catch(e) {}" style="position: absolute; opacity: 0; width: 0; height: 0; top: 0; left: 0;">
-            </label>
+            <div class="day-slot">
+                <label class="day-bubble calendar-btn">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
+                    <input type="date" value="{{ target_date.strftime('%Y-%m-%d') }}" onchange="window.location.href='?fecha=' + this.value" onclick="try { this.showPicker(); } catch(e) {}" style="position: absolute; opacity: 0; width: 0; height: 0; top: 0; left: 0;">
+                </label>
+            </div>
             
             {% for d in week_dates %}
-            <a href="?fecha={{ d.date_str }}" class="day-bubble {% if d.is_target %}active{% endif %}">
-                {% if d.is_today %}<div class="badge-today">HOY</div>{% endif %}
-                <span class="day-name">{{ d.day_name }}</span>
-                <span class="day-number">{{ d.day_number }}</span>
+            <a href="?fecha={{ d.date_str }}" class="day-slot {% if d.is_target %}active{% endif %}">
+                <div class="day-bubble {% if d.is_target %}active{% endif %}">
+                    {% if d.is_today %}<div class="badge-today">HOY</div>{% endif %}
+                    <span class="day-name">{{ d.day_name }}</span>
+                    <span class="day-number">{{ d.day_number }}</span>
+                </div>
+                <span class="day-turnos-count {% if d.turnos_count == 0 %}is-empty{% endif %}">
+                    {{ d.turnos_count }} {{ 'turno' if d.turnos_count == 1 else 'turnos' }}
+                </span>
             </a>
             {% endfor %}
         </div>
