@@ -19,7 +19,12 @@ from app.whatsapp import conversation
 
 @pytest.fixture()
 def db_session():
-    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    from sqlalchemy.pool import StaticPool
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     Base.metadata.create_all(bind=engine)
     db = TestingSessionLocal()
@@ -468,3 +473,99 @@ def test_preserved_durations_prevents_overbooking_when_shortening_slots(db_sessi
     assert a2 is not None
     # Intentar doble reserva exacta de 10:30 debe fallar
     assert create_appointment(db_session, "5491100005555", "Duplicado", srv.id, date(2026, 12, 24), time(10, 30), sample_tenant.id) is None
+
+
+def test_admin_manual_appointment_with_custom_time(db_session, sample_tenant):
+    from fastapi.testclient import TestClient
+    from app.admin.router import get_admin_session, get_db, verify_csrf
+    from app.main import app
+
+    srv = Service(
+        tenant_id=sample_tenant.id,
+        name="Corte",
+        duration_minutes=45,
+        price=15000,
+        active=True,
+    )
+    db_session.add(srv)
+    db_session.commit()
+    db_session.refresh(srv)
+
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[get_admin_session] = lambda: sample_tenant
+    app.dependency_overrides[verify_csrf] = lambda: None
+    try:
+        client = TestClient(app)
+
+        # 1) Horario fuera de grilla / descanso del mediodía (14:20) con formato HH:MM:SS
+        res1 = client.post(
+            "/admin/turnos/nuevo",
+            data={
+                "date": "2026-12-18",
+                "client_name": "Juan Presencial",
+                "client_phone": "",
+                "service_id": str(srv.id),
+                "time": "14:20:00",
+                "is_custom_time": "true",
+            },
+            follow_redirects=False,
+        )
+        assert res1.status_code == 303
+
+        # 2) Doble envío accidental del mismo cliente y hora no debe duplicar
+        res_dup = client.post(
+            "/admin/turnos/nuevo",
+            data={
+                "date": "2026-12-18",
+                "client_name": "Juan Presencial",
+                "client_phone": "",
+                "service_id": str(srv.id),
+                "time": "14:20",
+                "is_custom_time": "true",
+            },
+            follow_redirects=False,
+        )
+        assert res_dup.status_code == 303
+
+        # 3) Sobre-turno manual del barbero (14:40, solapando con 14:20 de 45 min) y día domingo cerrado (2026-12-20)
+        res2 = client.post(
+            "/admin/turnos/nuevo",
+            data={
+                "date": "2026-12-18",
+                "client_name": "Amigo SobreTurno",
+                "client_phone": "5491199998888",
+                "service_id": str(srv.id),
+                "time": "14:40",
+                "is_custom_time": "true",
+            },
+            follow_redirects=False,
+        )
+        assert res2.status_code == 303
+
+        res_sunday = client.post(
+            "/admin/turnos/nuevo",
+            data={
+                "date": "2026-12-20",
+                "client_name": "Cliente Domingo",
+                "client_phone": "",
+                "service_id": str(srv.id),
+                "time": "11:15",
+                "is_custom_time": "true",
+            },
+            follow_redirects=False,
+        )
+        assert res_sunday.status_code == 303
+    finally:
+        app.dependency_overrides.clear()
+
+    viernes_appts = get_appointments_by_date(db_session, date(2026, 12, 18), sample_tenant.id)
+    assert len(viernes_appts) == 2
+    assert [(a.client.name, a.time) for a in viernes_appts] == [
+        ("Juan Presencial", time(14, 20)),
+        ("Amigo SobreTurno", time(14, 40)),
+    ]
+
+    domingo_appts = get_appointments_by_date(db_session, date(2026, 12, 20), sample_tenant.id)
+    assert len(domingo_appts) == 1
+    assert domingo_appts[0].client.name == "Cliente Domingo"
+    assert domingo_appts[0].time == time(11, 15)

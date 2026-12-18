@@ -802,6 +802,7 @@ async def add_manual_appointment(
     service_id: int = Form(...),
     date: str = Form(...),
     time: str = Form(...),
+    is_custom_time: str = Form("false"),
     db: Session = Depends(get_db),
     tenant: Tenant | None = Depends(get_admin_session),
     csrf: None = Depends(verify_csrf)
@@ -810,15 +811,28 @@ async def add_manual_appointment(
         return RedirectResponse(url="/admin/login", status_code=303)
         
     try:
-        target_date = datetime.strptime(date, "%Y-%m-%d").date()
-        target_time = datetime.strptime(time, "%H:%M").time()
+        from datetime import time as dt_time
+        target_date = datetime.strptime(date.strip(), "%Y-%m-%d").date()
+        time_parts = time.strip().split(":")
+        target_time = dt_time(int(time_parts[0]), int(time_parts[1]))
         
-        # Phone logic (use dummy if empty)
+        # Phone logic (use unique dummy if empty so two walk-in clients never overwrite each other)
         phone = client_phone.strip()
         if not phone:
-            phone = f"manual_{int(datetime.now().timestamp())}"
+            phone = f"manual_{int(datetime.now().timestamp() * 1000)}_{secrets.token_hex(3)}"
             
-        create_appointment(db, phone, client_name, service_id, target_date, target_time, tenant.id, allow_past=True)
+        custom_flag = str(is_custom_time).strip().lower() in ("true", "1", "yes", "on")
+        create_appointment(
+            db,
+            phone,
+            client_name.strip(),
+            service_id,
+            target_date,
+            target_time,
+            tenant.id,
+            allow_past=True,
+            allow_custom_time=custom_flag,
+        )
     except Exception as e:
         db.rollback()
         print(f"Error creating manual appointment: {e}")

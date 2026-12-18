@@ -32,7 +32,8 @@ def create_appointment(
     apt_time: time, 
     tenant_id: int, 
     status: str = "confirmed",
-    allow_past: bool = False
+    allow_past: bool = False,
+    allow_custom_time: bool = False,
 ) -> Appointment | None:
     """Crea un nuevo turno para el cliente de un tenant específico."""
     service = db.query(Service).filter(Service.id == service_id, Service.tenant_id == tenant_id).first()
@@ -45,30 +46,47 @@ def create_appointment(
     if not tenant:
         return None
         
-    # Doble chequeo de concurrencia: verificar si el turno sigue disponible
-    available_slots = get_available_slots(db, apt_date, service_id, tenant_id, include_past=allow_past)
-    if apt_time not in available_slots:
-        db.rollback() # Liberar el lock
-        return None
-        
-    # Verificación estricta de solapamiento para evitar cualquier doble reserva concurrente
-    duration = get_effective_slot_duration(tenant, apt_date, service)
-    apt_start = datetime.combine(apt_date, apt_time)
-    apt_end = apt_start + timedelta(minutes=duration)
-    
-    existing_conflicts = db.query(Appointment).filter(
-        Appointment.tenant_id == tenant_id,
-        Appointment.date == apt_date,
-        Appointment.status.in_(['confirmed', 'pending'])
-    ).all()
-    
-    for existing in existing_conflicts:
-        e_dur = get_effective_slot_duration(tenant, apt_date, existing.service, appointment_id=existing.id)
-        e_start = datetime.combine(existing.date, existing.time)
-        e_end = e_start + timedelta(minutes=e_dur)
-        if apt_start < e_end and e_start < apt_end:
-            db.rollback()
+    if allow_custom_time:
+        # Turno manual con hora personalizada desde el panel admin:
+        # permitir horarios fuera de grilla, fuera de franja o sobre-turnos del barbero,
+        # evitando únicamente duplicados accidentales por doble envío del mismo cliente y hora.
+        normalized_name = (name or "").strip().lower()
+        same_slot_appts = db.query(Appointment).filter(
+            Appointment.tenant_id == tenant_id,
+            Appointment.date == apt_date,
+            Appointment.time == apt_time,
+            Appointment.status.in_(['confirmed', 'pending', 'completed'])
+        ).all()
+        for existing in same_slot_appts:
+            existing_name = (existing.client.name if existing.client and existing.client.name else "").strip().lower()
+            if existing_name == normalized_name and existing.service_id == service_id:
+                db.rollback()
+                return None
+    else:
+        # Doble chequeo de concurrencia: verificar si el turno sigue disponible
+        available_slots = get_available_slots(db, apt_date, service_id, tenant_id, include_past=allow_past)
+        if apt_time not in available_slots:
+            db.rollback() # Liberar el lock
             return None
+            
+        # Verificación estricta de solapamiento para evitar cualquier doble reserva concurrente
+        duration = get_effective_slot_duration(tenant, apt_date, service)
+        apt_start = datetime.combine(apt_date, apt_time)
+        apt_end = apt_start + timedelta(minutes=duration)
+        
+        existing_conflicts = db.query(Appointment).filter(
+            Appointment.tenant_id == tenant_id,
+            Appointment.date == apt_date,
+            Appointment.status.in_(['confirmed', 'pending'])
+        ).all()
+        
+        for existing in existing_conflicts:
+            e_dur = get_effective_slot_duration(tenant, apt_date, existing.service, appointment_id=existing.id)
+            e_start = datetime.combine(existing.date, existing.time)
+            e_end = e_start + timedelta(minutes=e_dur)
+            if apt_start < e_end and e_start < apt_end:
+                db.rollback()
+                return None
         
     client = get_or_create_client(db, phone, name, tenant_id, commit=False)
     

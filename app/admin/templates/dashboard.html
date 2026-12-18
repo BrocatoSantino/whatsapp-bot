@@ -180,15 +180,16 @@
         <div style="margin-bottom: 2rem;">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem;">
                 <label class="form-label" style="margin: 0;">Horario</label>
-                <button type="button" id="toggleCustomTimeBtn" onclick="toggleCustomTime()" style="background: none; border: none; color: var(--accent); font-size: 0.8rem; cursor: pointer; text-decoration: underline; display: none;">
+                <button type="button" id="toggleCustomTimeBtn" onclick="toggleCustomTime(null, true)" style="background: none; border: none; color: var(--text-primary); font-size: 0.8rem; cursor: pointer; text-decoration: underline;">
                     Ingresar manual
                 </button>
             </div>
+            <input type="hidden" name="is_custom_time" id="isCustomTimeInput" value="false">
             <select name="time" id="manualTime" class="form-input" required disabled>
                 <option value="" disabled selected>Primero seleccione un servicio</option>
             </select>
             <div id="customTimeContainer" style="display: none; margin-top: 0.5rem;">
-                <input type="time" id="customTimeInput" class="form-input" placeholder="HH:MM">
+                <input type="time" id="customTimeInput" class="form-input" placeholder="HH:MM" disabled>
                 <span style="font-size: 0.75rem; color: var(--text-secondary); display: block; margin-top: 0.25rem;">Ingresá el horario exacto para este turno</span>
             </div>
         </div>
@@ -243,52 +244,78 @@
         document.body.style.overflow = '';
     }
 
-    function toggleCustomTime(forceManual = null) {
+    let userForcedManualTime = false;
+
+    function updateManualSubmitState() {
+        const serviceSelect = document.getElementById('manualService');
+        const timeSelect = document.getElementById('manualTime');
+        const customInput = document.getElementById('customTimeInput');
+        const isCustom = document.getElementById('isCustomTimeInput').value === 'true';
+        const submitBtn = document.getElementById('manualSubmitBtn');
+
+        const hasService = Boolean(serviceSelect && serviceSelect.value);
+        const hasTime = isCustom ? Boolean(customInput && customInput.value) : Boolean(timeSelect && timeSelect.value);
+        submitBtn.disabled = !(hasService && hasTime);
+    }
+
+    function toggleCustomTime(forceManual = null, fromUserClick = false) {
         const container = document.getElementById('customTimeContainer');
         const timeSelect = document.getElementById('manualTime');
         const customInput = document.getElementById('customTimeInput');
+        const isCustomTimeInput = document.getElementById('isCustomTimeInput');
         const btn = document.getElementById('toggleCustomTimeBtn');
-        const submitBtn = document.getElementById('manualSubmitBtn');
 
         const shouldBeManual = forceManual !== null ? forceManual : (container.style.display === 'none');
+        if (fromUserClick) {
+            userForcedManualTime = shouldBeManual;
+        }
 
         if (shouldBeManual) {
             container.style.display = 'block';
             timeSelect.removeAttribute('required');
             timeSelect.style.display = 'none';
+            timeSelect.disabled = true;
+            timeSelect.name = '';
+
+            customInput.disabled = false;
             customInput.setAttribute('required', 'required');
             customInput.name = 'time';
-            timeSelect.name = '';
+            isCustomTimeInput.value = 'true';
             btn.textContent = 'Ver lista de horarios';
-            if (customInput.value) submitBtn.disabled = false;
-            customInput.oninput = function() {
-                submitBtn.disabled = !this.value;
-            };
+
+            customInput.oninput = updateManualSubmitState;
+            customInput.onchange = updateManualSubmitState;
         } else {
+            const serviceSelect = document.getElementById('manualService');
+            const hasRealSlots = timeSelect.options.length > 1;
             container.style.display = 'none';
+            customInput.removeAttribute('required');
+            customInput.disabled = true;
+            customInput.name = '';
+
             timeSelect.style.display = 'block';
+            timeSelect.disabled = !(serviceSelect && serviceSelect.value && hasRealSlots);
             timeSelect.setAttribute('required', 'required');
             timeSelect.name = 'time';
-            customInput.removeAttribute('required');
-            customInput.name = '';
+            isCustomTimeInput.value = 'false';
             btn.textContent = 'Ingresar manual';
-            submitBtn.disabled = !timeSelect.value;
         }
+        updateManualSubmitState();
     }
 
     async function fetchAvailableSlots() {
         const serviceSelect = document.getElementById('manualService');
         const timeSelect = document.getElementById('manualTime');
-        const submitBtn = document.getElementById('manualSubmitBtn');
-        const toggleBtn = document.getElementById('toggleCustomTimeBtn');
         const date = document.getElementById('manualDate').value;
         const serviceId = serviceSelect.value;
         
-        if (!serviceId) return;
+        if (!serviceId) {
+            updateManualSubmitState();
+            return;
+        }
         
-        toggleBtn.style.display = 'inline-block';
         timeSelect.disabled = true;
-        submitBtn.disabled = true;
+        updateManualSubmitState();
         timeSelect.innerHTML = '<option value="" disabled selected>Cargando horarios...</option>';
         
         try {
@@ -301,7 +328,6 @@
                 // Activar opción de ingreso manual automáticamente para no bloquear al usuario
                 toggleCustomTime(true);
             } else {
-                toggleCustomTime(false);
                 timeSelect.innerHTML = '<option value="" disabled selected>Seleccione un horario...</option>';
                 slots.forEach(slot => {
                     const opt = document.createElement('option');
@@ -309,11 +335,14 @@
                     opt.textContent = slot.time;
                     timeSelect.appendChild(opt);
                 });
-                timeSelect.disabled = false;
-                
-                timeSelect.onchange = function() {
-                    submitBtn.disabled = !this.value;
-                };
+                timeSelect.onchange = updateManualSubmitState;
+
+                if (userForcedManualTime) {
+                    toggleCustomTime(true);
+                } else {
+                    timeSelect.disabled = false;
+                    toggleCustomTime(false);
+                }
             }
         } catch (e) {
             console.error(e);
@@ -323,10 +352,15 @@
     }
 
     // Prevenir doble envío en formulario de turno manual
-    document.getElementById('manualTurnoForm').addEventListener('submit', function() {
+    document.getElementById('manualTurnoForm').addEventListener('submit', function(e) {
+        if (this.dataset.submitting === 'true') {
+            e.preventDefault();
+            return;
+        }
+        this.dataset.submitting = 'true';
         const submitBtn = document.getElementById('manualSubmitBtn');
-        submitBtn.disabled = true;
         submitBtn.textContent = 'Guardando...';
+        setTimeout(() => { submitBtn.disabled = true; }, 0);
     });
 </script>
 
