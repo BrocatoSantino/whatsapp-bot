@@ -317,39 +317,40 @@ async def dashboard(
 
     raw_appointments = get_appointments_by_date(db, target_date, tenant.id)
         
-    # Auto-crear turnos de reglas recurrentes para este día
+    # Auto-crear turnos de reglas recurrentes para este día (sin resucitar los cancelados/no_show)
+    from app.services.availability import is_recurring_rule_cancelled_for_date
     all_recurring_rules = db.query(RecurringAppointment).filter(
         RecurringAppointment.tenant_id == tenant.id,
         RecurringAppointment.active == True
     ).all()
     recurring_rules = [r for r in all_recurring_rules if r.day_of_week == target_date.weekday()]
     
+    created_recurring = False
     for rule in recurring_rules:
-        # Verificar si ya existe un appointment para esta regla en esta fecha
-        existing = db.query(Appointment).filter(
-            Appointment.tenant_id == tenant.id,
-            Appointment.date == target_date,
-            Appointment.time == rule.time,
-            Appointment.status.in_(['confirmed', 'pending', 'completed'])
-        ).first()
-        
-        if not existing:
-            from app.services.appointment import get_or_create_client
-            phone = rule.client_phone if rule.client_phone else f"fijo_{rule.id}"
-            client = get_or_create_client(db, phone, rule.client_name, tenant.id)
-            auto_apt = Appointment(
-                tenant_id=tenant.id,
-                client_id=client.id,
-                service_id=rule.service_id,
-                date=target_date,
-                time=rule.time,
-                status="confirmed"
-            )
-            db.add(auto_apt)
-            db.commit()
+        has_active_at_time = any(
+            apt.time == rule.time and apt.status in ('confirmed', 'pending', 'completed')
+            for apt in raw_appointments
+        )
+        if has_active_at_time or is_recurring_rule_cancelled_for_date(rule, raw_appointments):
+            continue
+
+        from app.services.appointment import get_or_create_client
+        phone = rule.client_phone if rule.client_phone else f"fijo_{rule.id}"
+        client = get_or_create_client(db, phone, rule.client_name, tenant.id)
+        auto_apt = Appointment(
+            tenant_id=tenant.id,
+            client_id=client.id,
+            service_id=rule.service_id,
+            date=target_date,
+            time=rule.time,
+            status="confirmed"
+        )
+        db.add(auto_apt)
+        db.commit()
+        created_recurring = True
     
     # Re-fetch appointments after auto-creation
-    if recurring_rules:
+    if created_recurring:
         raw_appointments = get_appointments_by_date(db, target_date, tenant.id)
 
     recaudacion = sum(app.service.price for app in raw_appointments if app.service and app.status in ['confirmed', 'pending', 'completed'])
@@ -380,27 +381,36 @@ async def dashboard(
     today_date = datetime.now(ar_tz).date()
     week_end_date = today_date + timedelta(days=6)
 
-    week_appts_rows = db.query(Appointment.date, Appointment.time).filter(
+    week_appts = db.query(Appointment).filter(
         Appointment.tenant_id == tenant.id,
         Appointment.date >= today_date,
         Appointment.date <= week_end_date,
-        Appointment.status.in_(['confirmed', 'pending', 'completed'])
     ).all()
 
     appts_times_by_date = defaultdict(list)
-    for apt_date, apt_time in week_appts_rows:
-        appts_times_by_date[apt_date].append(apt_time)
+    inactive_appts_by_date = defaultdict(list)
+    for apt in week_appts:
+        if apt.status in ('confirmed', 'pending', 'completed'):
+            appts_times_by_date[apt.date].append(apt.time)
+        elif apt.status in ('cancelled', 'no_show'):
+            inactive_appts_by_date[apt.date].append(apt)
 
-    recurring_times_by_weekday = defaultdict(set)
+    recurring_rules_by_weekday = defaultdict(list)
     for rule in all_recurring_rules:
-        recurring_times_by_weekday[rule.day_of_week].add(rule.time)
+        recurring_rules_by_weekday[rule.day_of_week].append(rule)
 
     week_dates = []
     # Generamos 7 días a partir de hoy (hoy y 6 días siguientes)
     for i in range(7):
         d = today_date + timedelta(days=i)
         day_times = appts_times_by_date[d]
-        unmaterialized_recurring = recurring_times_by_weekday[d.weekday()] - set(day_times)
+        day_rules = recurring_rules_by_weekday[d.weekday()]
+        active_recurring_times = {
+            r.time
+            for r in day_rules
+            if not is_recurring_rule_cancelled_for_date(r, inactive_appts_by_date[d])
+        }
+        unmaterialized_recurring = active_recurring_times - set(day_times)
         turnos_count = len(day_times) + len(unmaterialized_recurring)
         week_dates.append({
             "date_str": d.strftime('%Y-%m-%d'),

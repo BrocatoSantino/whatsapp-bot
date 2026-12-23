@@ -1,7 +1,43 @@
 from datetime import date, time, datetime, timedelta, timezone
 import json
 from sqlalchemy.orm import Session
-from app.models import Appointment, Service, Tenant, BlockedTime
+from app.models import Appointment, Service, Tenant, BlockedTime, RecurringAppointment
+from app.whatsapp.client import normalize_phone
+
+
+def appointment_matches_recurring_rule(apt: Appointment, rule: RecurringAppointment) -> bool:
+    """Indica si un turno pertenece al cliente de una regla fija recurrente."""
+    if not apt.client:
+        return False
+
+    rule_phone = (rule.client_phone or "").strip()
+    apt_phone = (apt.client.phone or "").strip()
+    if rule_phone:
+        if apt_phone == rule_phone:
+            return True
+        norm_rule = normalize_phone(rule_phone)
+        norm_apt = normalize_phone(apt_phone)
+        if norm_rule and norm_apt and norm_rule == norm_apt:
+            return True
+    elif apt_phone == f"fijo_{rule.id}":
+        return True
+
+    rule_name = (rule.client_name or "").strip().lower()
+    apt_name = (apt.client.name or "").strip().lower()
+    return bool(rule_name and apt_name == rule_name)
+
+
+def is_recurring_rule_cancelled_for_date(
+    rule: RecurringAppointment,
+    day_appointments: list[Appointment],
+) -> bool:
+    """Indica si la ocurrencia de un turno fijo fue cancelada o marcada inasistencia en la fecha."""
+    return any(
+        apt.time == rule.time
+        and apt.status in ("cancelled", "no_show")
+        and appointment_matches_recurring_rule(apt, rule)
+        for apt in day_appointments
+    )
 
 def _get_tenant_schedule_rules(tenant: Tenant) -> tuple[list[int], dict]:
     """Extrae días laborables y excepciones de horario del tenant."""
@@ -254,14 +290,15 @@ def get_available_slots(db: Session, target_date: date, service_id: int, tenant_
     # Recopilar todos los intervalos ocupados (busy_start, busy_end) para target_date
     busy_intervals = []
 
-    # 1. Turnos existentes confirmados / pendientes / completados
-    appointments = db.query(Appointment).filter(
+    # 1. Turnos del día (activos bloquean horario; cancelados/no_show evitan re-bloquear fijos anulados ese día)
+    day_appointments = db.query(Appointment).filter(
         Appointment.tenant_id == tenant_id,
         Appointment.date == target_date,
-        Appointment.status.in_(['confirmed', 'pending', 'completed'])
     ).all()
     
-    for apt in appointments:
+    for apt in day_appointments:
+        if apt.status not in ('confirmed', 'pending', 'completed'):
+            continue
         if str(apt.id) in preserved_durations:
             apt_duration = preserved_durations[str(apt.id)]
         elif date_slot_duration is not None:
@@ -273,14 +310,15 @@ def get_available_slots(db: Session, target_date: date, service_id: int, tenant_
         apt_end = apt_start + timedelta(minutes=apt_duration)
         busy_intervals.append((apt_start, apt_end))
                 
-    # 2. Slots ocupados por turnos fijos recurrentes
-    from app.models import RecurringAppointment
+    # 2. Slots ocupados por turnos fijos recurrentes (omitir si fue cancelado puntualmente para esta fecha)
     recurring = db.query(RecurringAppointment).filter(
         RecurringAppointment.tenant_id == tenant_id,
         RecurringAppointment.day_of_week == target_date.weekday(),
         RecurringAppointment.active == True
     ).all()
     for rec in recurring:
+        if is_recurring_rule_cancelled_for_date(rec, day_appointments):
+            continue
         if date_slot_duration is not None:
             rec_duration = date_slot_duration
         else:
