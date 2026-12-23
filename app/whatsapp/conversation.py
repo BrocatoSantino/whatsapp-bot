@@ -302,31 +302,36 @@ def _get_demo_flow_id(tenant: Tenant) -> str | None:
     return flow_id or None
 
 
-async def _send_demo_booking_flow(phone: str, name: str, tenant: Tenant, flow_id: str):
+async def _send_demo_booking_flow(phone: str, name: str, tenant: Tenant, flow_id: str) -> bool:
     greeting = f"¡Hola {name}!" if name else "¡Hola!"
     body = (
         f"💈 {greeting} Soy el asistente de *{tenant.name}*.\n\n"
         f"Tocá el botón para sacar turno sin salir de WhatsApp 👇\n\n"
         f"_(También podés escribir *mis turnos* o *cancelar*)_"
     )
-    await send_flow_message(
-        phone=phone,
-        body=body,
-        flow_id=flow_id,
-        flow_cta="📅 Sacar turno",
-        flow_token=f"t{tenant.id}|{phone}|{name or ''}",
-        phone_number_id=tenant.wa_phone_number_id,
-        access_token=tenant.wa_access_token,
-        mode=os.getenv("WA_DEMO_FLOW_MODE", "draft"),
-    )
+    try:
+        await send_flow_message(
+            phone=phone,
+            body=body,
+            flow_id=flow_id,
+            flow_cta="📅 Sacar turno",
+            flow_token=f"t{tenant.id}|{phone}|{name or ''}",
+            phone_number_id=tenant.wa_phone_number_id,
+            access_token=tenant.wa_access_token,
+            mode=os.getenv("WA_DEMO_FLOW_MODE", "draft"),
+        )
+        return True
+    except Exception as exc:
+        logger.warning(f"No se pudo enviar WhatsApp Flow en demo (fallback a menú clásico): {exc}")
+        return False
 
 
 async def _handle_idle(phone: str, name: str, db: Session, tenant: Tenant):
     demo_flow_id = _get_demo_flow_id(tenant)
     if demo_flow_id:
-        await _send_demo_booking_flow(phone, name, tenant, demo_flow_id)
-        update_conversation(db, tenant.id, phone, "MENU")
-        return
+        if await _send_demo_booking_flow(phone, name, tenant, demo_flow_id):
+            update_conversation(db, tenant.id, phone, "MENU")
+            return
 
     greeting = f"¡Hola {name}!" if name else "¡Hola!"
     display_phone = tenant.owner_phone
@@ -375,8 +380,8 @@ async def _handle_menu(phone: str, message: str, conv: dict, db: Session, tenant
     if message in ("sacar_turno", "1", *HOLIDAY_TRIGGER_VALUES):
         demo_flow_id = _get_demo_flow_id(tenant)
         if demo_flow_id:
-            await _send_demo_booking_flow(phone, "", tenant, demo_flow_id)
-            return
+            if await _send_demo_booking_flow(phone, "", tenant, demo_flow_id):
+                return
         holiday_mode = message in HOLIDAY_TRIGGER_VALUES
         services = get_all_services(db, tenant.id)
         if not services:
