@@ -9,3 +9,4 @@ psycopg2-binary
 psycopg[binary]
 cachetools
 itsdangerous
+cryptography

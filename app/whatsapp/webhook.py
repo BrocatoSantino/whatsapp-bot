@@ -75,6 +75,14 @@ def parse_message(body: dict) -> dict | None:
         changes = entry.get("changes", [])[0]
         value = changes.get("value", {})
         
+        if "statuses" in value:
+            for st in value.get("statuses", []):
+                if st.get("status") == "failed":
+                    logger.error(
+                        f"Meta delivery failed for recipient={st.get('recipient_id')} "
+                        f"errors={st.get('errors')}"
+                    )
+
         if "messages" not in value:
             return None
             
@@ -104,6 +112,8 @@ def parse_message(body: dict) -> dict | None:
                 text = interactive.get("button_reply", {}).get("id", "")
             elif int_type == "list_reply":
                 text = interactive.get("list_reply", {}).get("id", "")
+            elif int_type == "nfm_reply":
+                text = "FLOW_COMPLETED"
         elif msg_type in ["audio", "image", "video", "sticker", "document"]:
             text = "UNSUPPORTED_MEDIA"
                 

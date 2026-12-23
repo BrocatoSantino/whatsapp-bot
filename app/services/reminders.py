@@ -15,6 +15,20 @@ def format_date(d: datetime.date) -> str:
 def format_time(t: datetime.time) -> str:
     return t.strftime("%H:%M")
 
+def _created_today_ar(
+    created_at: datetime.datetime | None,
+    today_ar: datetime.date,
+    ar_tz: datetime.timezone,
+) -> bool:
+    """Devuelve True si created_at (guardado en UTC naive por DB) corresponde al día actual en ART."""
+    if created_at is None:
+        return False
+    if created_at.tzinfo is None:
+        created_ar = created_at.replace(tzinfo=datetime.timezone.utc).astimezone(ar_tz)
+    else:
+        created_ar = created_at.astimezone(ar_tz)
+    return created_ar.date() >= today_ar
+
 async def send_tomorrow_reminders():
     db = SessionLocal()
     try:
@@ -34,6 +48,11 @@ async def send_tomorrow_reminders():
 
         for apt in appointments:
             if not apt.client or not apt.client.phone or not apt.tenant:
+                continue
+
+            # Omitir recordatorio si el turno fue creado hoy mismo (en horario Argentina)
+            if _created_today_ar(apt.created_at, now.date(), ar_tz):
+                logger.info(f"Omitiendo recordatorio para turno creado hoy (turno {apt.id})")
                 continue
                 
             phone = apt.client.phone

@@ -2,6 +2,7 @@ from fastapi import FastAPI, Depends
 from sqlalchemy.orm import Session
 from app.database import engine, Base, get_db
 from app.whatsapp.webhook import router as webhook_router
+from app.whatsapp.flows import router as flows_router
 from app.admin.router import router as admin_router
 import logging
 
@@ -24,6 +25,7 @@ app.add_middleware(SessionMiddleware, secret_key=os.environ.get("SECRET_KEY", "t
 
 # Montar routers
 app.include_router(webhook_router)
+app.include_router(flows_router)
 app.include_router(admin_router)
 
 import os
