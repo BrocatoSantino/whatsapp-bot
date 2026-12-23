@@ -4,7 +4,7 @@ import datetime
 import logging
 import json as json_module
 from sqlalchemy.orm import Session
-from app.whatsapp.client import send_message, send_reply_buttons, send_list, send_template_message, send_flow_message
+from app.whatsapp.client import send_message, send_reply_buttons, send_list, send_template_message
 from app.services.appointment import (
     get_or_create_client,
     create_appointment,
@@ -179,10 +179,6 @@ def reset_conversation(db: Session, tenant_id: int, phone: str):
 
 async def handle_message(phone: str, name: str, message: str, message_id: str, db: Session, tenant: Tenant):
     try:
-        if message == "FLOW_COMPLETED":
-            reset_conversation(db, tenant.id, phone)
-            return
-
         msg = message.strip().lower()
 
         # --- Manejo de audios/imágenes ---
@@ -295,44 +291,7 @@ async def handle_message(phone: str, name: str, message: str, message_id: str, d
 # IDLE → Mostrar menú con botones
 # ---------------------------------------------------------------------------
 
-def _get_demo_flow_id(tenant: Tenant) -> str | None:
-    if getattr(tenant, "username", None) != "demo":
-        return None
-    flow_id = os.getenv("WA_DEMO_FLOW_ID", "").strip()
-    return flow_id or None
-
-
-async def _send_demo_booking_flow(phone: str, name: str, tenant: Tenant, flow_id: str) -> bool:
-    greeting = f"¡Hola {name}!" if name else "¡Hola!"
-    body = (
-        f"💈 {greeting} Soy el asistente de *{tenant.name}*.\n\n"
-        f"Tocá el botón para sacar turno sin salir de WhatsApp 👇\n\n"
-        f"_(También podés escribir *mis turnos* o *cancelar*)_"
-    )
-    try:
-        await send_flow_message(
-            phone=phone,
-            body=body,
-            flow_id=flow_id,
-            flow_cta="📅 Sacar turno",
-            flow_token=f"t{tenant.id}|{phone}|{name or ''}",
-            phone_number_id=tenant.wa_phone_number_id,
-            access_token=tenant.wa_access_token,
-            mode=os.getenv("WA_DEMO_FLOW_MODE", "draft"),
-        )
-        return True
-    except Exception as exc:
-        logger.warning(f"No se pudo enviar WhatsApp Flow en demo (fallback a menú clásico): {exc}")
-        return False
-
-
 async def _handle_idle(phone: str, name: str, db: Session, tenant: Tenant):
-    demo_flow_id = _get_demo_flow_id(tenant)
-    if demo_flow_id:
-        if await _send_demo_booking_flow(phone, name, tenant, demo_flow_id):
-            update_conversation(db, tenant.id, phone, "MENU")
-            return
-
     greeting = f"¡Hola {name}!" if name else "¡Hola!"
     display_phone = tenant.owner_phone
     if display_phone and display_phone.startswith("549"):
@@ -378,10 +337,6 @@ async def _handle_menu(phone: str, message: str, conv: dict, db: Session, tenant
 
     # ---- SACAR TURNO ----
     if message in ("sacar_turno", "1", *HOLIDAY_TRIGGER_VALUES):
-        demo_flow_id = _get_demo_flow_id(tenant)
-        if demo_flow_id:
-            if await _send_demo_booking_flow(phone, "", tenant, demo_flow_id):
-                return
         holiday_mode = message in HOLIDAY_TRIGGER_VALUES
         services = get_all_services(db, tenant.id)
         if not services:
