@@ -1,12 +1,13 @@
 from fastapi import APIRouter, Request, Form, Depends, Cookie
-from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 from datetime import datetime, date, timedelta, timezone
 
 from app.database import get_db
-from app.models import Appointment, Tenant, Service, RecurringAppointment
+from app.models import Appointment, Tenant, Service, RecurringAppointment, PushSubscription
 from app.services.appointment import get_appointments_by_date, cancel_appointment
+from app.services.push import get_vapid_public_key, notify_tenant_push
 
 router = APIRouter()
 import os
@@ -71,6 +72,17 @@ def verify_csrf(request: Request, csrf_token: str = Form(...)):
     expected_token = request.session.get("csrf_token")
     if not expected_token or not secrets.compare_digest(expected_token, csrf_token):
         raise HTTPException(status_code=403, detail="Invalid CSRF Token")
+
+def verify_json_csrf(request: Request):
+    expected_token = request.session.get("csrf_token")
+    header_token = request.headers.get("X-CSRF-Token", "")
+    if not expected_token or not secrets.compare_digest(expected_token, header_token):
+        raise HTTPException(status_code=403, detail="Invalid CSRF Token")
+
+@router.get("/sw.js")
+async def service_worker():
+    sw_path = os.path.join(current_dir, "static", "sw.js")
+    return FileResponse(sw_path, media_type="application/javascript", headers={"Cache-Control": "no-cache"})
 
 @router.get("/admin/login", response_class=HTMLResponse)
 async def login_get(request: Request, tenant: Tenant | None = Depends(get_admin_session)):
@@ -1084,3 +1096,96 @@ async def delete_recurring_appointment(
         print(f"Error deleting recurring appointment: {e}")
     
     return RedirectResponse(url="/admin/turnos_fijos", status_code=303)
+
+
+@router.get("/admin/push/vapid-public-key")
+async def push_vapid_public_key(tenant: Tenant | None = Depends(get_admin_session)):
+    if not tenant:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    return {"public_key": get_vapid_public_key()}
+
+
+@router.post("/admin/push/subscribe")
+async def push_subscribe(
+    request: Request,
+    db: Session = Depends(get_db),
+    tenant: Tenant | None = Depends(get_admin_session),
+    csrf: None = Depends(verify_json_csrf),
+):
+    if not tenant:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+
+    endpoint = (payload.get("endpoint") or "").strip()
+    keys = payload.get("keys") or {}
+    p256dh = (keys.get("p256dh") or "").strip()
+    auth = (keys.get("auth") or "").strip()
+    if not endpoint or not p256dh or not auth:
+        raise HTTPException(status_code=400, detail="Missing push subscription fields")
+
+    user_agent = (request.headers.get("User-Agent") or "")[:255]
+    existing = db.query(PushSubscription).filter(PushSubscription.endpoint == endpoint).first()
+    if existing:
+        existing.tenant_id = tenant.id
+        existing.p256dh = p256dh
+        existing.auth = auth
+        existing.user_agent = user_agent
+    else:
+        db.add(
+            PushSubscription(
+                tenant_id=tenant.id,
+                endpoint=endpoint,
+                p256dh=p256dh,
+                auth=auth,
+                user_agent=user_agent,
+            )
+        )
+    db.commit()
+    return {"status": "subscribed"}
+
+
+@router.post("/admin/push/unsubscribe")
+async def push_unsubscribe(
+    request: Request,
+    db: Session = Depends(get_db),
+    tenant: Tenant | None = Depends(get_admin_session),
+    csrf: None = Depends(verify_json_csrf),
+):
+    if not tenant:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+
+    endpoint = (payload.get("endpoint") or "").strip()
+    if endpoint:
+        db.query(PushSubscription).filter(
+            PushSubscription.tenant_id == tenant.id,
+            PushSubscription.endpoint == endpoint,
+        ).delete(synchronize_session=False)
+        db.commit()
+    return {"status": "unsubscribed"}
+
+
+@router.post("/admin/push/test")
+async def push_test(
+    db: Session = Depends(get_db),
+    tenant: Tenant | None = Depends(get_admin_session),
+    csrf: None = Depends(verify_json_csrf),
+):
+    if not tenant:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    if not get_vapid_public_key():
+        raise HTTPException(status_code=503, detail="VAPID keys not configured")
+    sent_count = await notify_tenant_push(
+        db,
+        tenant.id,
+        title=f"{tenant.name} — Prueba",
+        body="Las notificaciones Push están activas en este dispositivo.",
+        url="/admin",
+    )
+    return {"status": "sent", "sent_count": sent_count}

@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import os
+from cachetools import TTLCache
 from fastapi import APIRouter, Request, HTTPException, Query, BackgroundTasks
 from app.config import WA_VERIFY_TOKEN, WA_APP_SECRET
 from app.database import SessionLocal
@@ -11,6 +12,7 @@ from app.models import Tenant
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+processed_message_ids = TTLCache(maxsize=10000, ttl=7200)
 
 @router.get("/webhook")
 async def verify_webhook(
@@ -49,6 +51,13 @@ async def webhook_post(request: Request, background_tasks: BackgroundTasks):
     msg_data = parse_message(body)
     
     if msg_data:
+        msg_id = msg_data.get("message_id")
+        if msg_id:
+            if msg_id in processed_message_ids:
+                logger.info(f"Mensaje duplicado ignorado: {msg_id}")
+                return {"status": "ok", "duplicate": True}
+            processed_message_ids[msg_id] = True
+
         # Buscar la empresa (Tenant) correspondiente al número que recibió el mensaje
         db = SessionLocal()
         try:

@@ -31,6 +31,7 @@ class Tenant(Base):
     appointments = relationship("Appointment", back_populates="tenant", cascade="all, delete-orphan")
     blocked_times = relationship("BlockedTime", back_populates="tenant", cascade="all, delete-orphan")
     recurring_appointments = relationship("RecurringAppointment", back_populates="tenant", cascade="all, delete-orphan")
+    push_subscriptions = relationship("PushSubscription", back_populates="tenant", cascade="all, delete-orphan")
 
 class BlockedTime(Base):
     """Modelo para excepciones y bloqueos de agenda por empresa."""
@@ -128,3 +129,18 @@ class RecurringAppointment(Base):
 
     tenant = relationship("Tenant", back_populates="recurring_appointments")
     service = relationship("Service")
+
+
+class PushSubscription(Base):
+    """Suscripciones Web Push (PWA) por tenant para avisos al dueño sin costo de WhatsApp."""
+    __tablename__ = "push_subscriptions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    tenant_id = Column(Integer, ForeignKey("tenants.id"), nullable=False, index=True)
+    endpoint = Column(String, nullable=False, unique=True)
+    p256dh = Column(String, nullable=False)
+    auth = Column(String, nullable=False)
+    user_agent = Column(String, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+    tenant = relationship("Tenant", back_populates="push_subscriptions")

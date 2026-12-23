@@ -15,19 +15,31 @@ def format_date(d: datetime.date) -> str:
 def format_time(t: datetime.time) -> str:
     return t.strftime("%H:%M")
 
-def _created_today_ar(
+def _should_skip_recent_appointment(
     created_at: datetime.datetime | None,
-    today_ar: datetime.date,
+    now_ar: datetime.datetime,
     ar_tz: datetime.timezone,
 ) -> bool:
-    """Devuelve True si created_at (guardado en UTC naive por DB) corresponde al día actual en ART."""
+    """Omite turnos creados hoy en ART o con menos de 24 horas de anticipación respecto al cron."""
     if created_at is None:
         return False
     if created_at.tzinfo is None:
         created_ar = created_at.replace(tzinfo=datetime.timezone.utc).astimezone(ar_tz)
     else:
         created_ar = created_at.astimezone(ar_tz)
-    return created_ar.date() >= today_ar
+    if created_ar.date() >= now_ar.date():
+        return True
+    return (now_ar - created_ar) < datetime.timedelta(hours=24)
+
+def _is_valid_whatsapp_phone(phone: str | None) -> bool:
+    """Filtra teléfonos internos o inválidos (manual_..., fijo_..., vacíos)."""
+    if not phone:
+        return False
+    cleaned = str(phone).strip()
+    if cleaned.startswith(("manual_", "fijo_")):
+        return False
+    digits = "".join(ch for ch in cleaned if ch.isdigit())
+    return len(digits) >= 8
 
 async def send_tomorrow_reminders():
     db = SessionLocal()
@@ -47,15 +59,17 @@ async def send_tomorrow_reminders():
         TEST_PHONES = [p.strip() for p in os.getenv("EXCLUDED_REMINDER_PHONES", "3329606324").split(",") if p.strip()]
 
         for apt in appointments:
-            if not apt.client or not apt.client.phone or not apt.tenant:
+            if not apt.client or not apt.tenant:
                 continue
 
-            # Omitir recordatorio si el turno fue creado hoy mismo (en horario Argentina)
-            if _created_today_ar(apt.created_at, now.date(), ar_tz):
-                logger.info(f"Omitiendo recordatorio para turno creado hoy (turno {apt.id})")
-                continue
-                
             phone = apt.client.phone
+            if not _is_valid_whatsapp_phone(phone):
+                logger.info(f"Omitiendo recordatorio para teléfono interno o inválido {phone!r} (turno {apt.id})")
+                continue
+
+            if _should_skip_recent_appointment(apt.created_at, now, ar_tz):
+                logger.info(f"Omitiendo recordatorio para turno reciente (<24h o creado hoy) (turno {apt.id})")
+                continue
             
             # Omitir envio de recordatorio si el numero coincide con la lista de prueba/excluidos
             if any(phone.endswith(tp) for tp in TEST_PHONES):

@@ -227,12 +227,13 @@ def test_holiday_booking_flow_with_multiple_services_and_back_button(
         "cancel_flow",
     ]
 
-    # 4. Elegir 31/12 -> pasa a elegir franja del día
+    # 4. Elegir 31/12 (con 2 horarios <= 9) -> saltea franja y pasa directo a elegir hora
     asyncio.run(conversation.handle_message(phone, "Juan", "date_2026-12-31", "m4", db_session, sample_tenant))
     conv = conversation.get_conversation(db_session, sample_tenant.id, phone)
-    assert conv["state"] == "CHOOSING_PART_OF_DAY"
+    assert conv["state"] == "CHOOSING_TIME"
     assert conv["data"]["chosen_date"] == "2026-12-31"
     assert conv["data"]["holiday_mode"] is True
+    assert conv["data"]["direct_from_date"] is True
 
     # 5. Volver a elegir día mantiene las fechas de Fiestas (no vuelve a los próximos 7 días)
     asyncio.run(conversation.handle_message(phone, "Juan", "back_to_date", "m5", db_session, sample_tenant))

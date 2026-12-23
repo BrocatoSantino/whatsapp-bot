@@ -4,7 +4,8 @@ import datetime
 import logging
 import json as json_module
 from sqlalchemy.orm import Session
-from app.whatsapp.client import send_message, send_reply_buttons, send_list, send_template_message
+from app.whatsapp.client import send_message, send_reply_buttons, send_list
+from app.services.push import notify_tenant_push
 from app.services.appointment import (
     get_or_create_client,
     create_appointment,
@@ -24,7 +25,7 @@ logger = logging.getLogger(__name__)
 # Estado de conversaciones en memoria
 # ---------------------------------------------------------------------------
 from cachetools import TTLCache
-conversations = TTLCache(maxsize=10000, ttl=600)
+conversations = TTLCache(maxsize=10000, ttl=7200)
 
 DIAS = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 MESES = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"]
@@ -83,14 +84,17 @@ def _get_db_state(db: Session, tenant_id: int, phone: str) -> ConversationState 
         ConversationState.phone == phone
     ).first()
 
+def _now_ar() -> datetime.datetime:
+    return datetime.datetime.now(ar_tz).replace(tzinfo=None)
+
 def get_conversation(db: Session, tenant_id: int, phone: str) -> dict:
-    now = datetime.datetime.now(ar_tz).replace(tzinfo=None)
+    now = _now_ar()
     
     # 1) Intentar leer de caché en memoria (rápido)
     key = (tenant_id, phone)
     if key in conversations:
         conv = conversations[key]
-        if now - conv["last_activity"] > datetime.timedelta(minutes=10):
+        if now - conv["last_activity"] > datetime.timedelta(minutes=120):
             reset_conversation(db, tenant_id, phone)
         else:
             conv["last_activity"] = now
@@ -99,7 +103,7 @@ def get_conversation(db: Session, tenant_id: int, phone: str) -> dict:
     # 2) Si no está en memoria, buscar en la base de datos
     try:
         db_state = _get_db_state(db, tenant_id, phone)
-        if db_state and (now - db_state.last_activity) <= datetime.timedelta(minutes=10):
+        if db_state and (now - db_state.last_activity) <= datetime.timedelta(minutes=120):
             conv = {
                 "state": db_state.state,
                 "data": json_module.loads(db_state.data_json) if db_state.data_json else {},
@@ -119,7 +123,7 @@ def get_conversation(db: Session, tenant_id: int, phone: str) -> dict:
     return conversations[key]
 
 def update_conversation(db: Session, tenant_id: int, phone: str, state: str, data: dict = None):
-    now = datetime.datetime.now(ar_tz).replace(tzinfo=None)
+    now = _now_ar()
     key = (tenant_id, phone)
     
     # Actualizar caché en memoria
@@ -154,7 +158,7 @@ def update_conversation(db: Session, tenant_id: int, phone: str, state: str, dat
         db.rollback()
 
 def reset_conversation(db: Session, tenant_id: int, phone: str):
-    now = datetime.datetime.now(ar_tz).replace(tzinfo=None)
+    now = _now_ar()
     key = (tenant_id, phone)
     
     # Resetear caché en memoria
@@ -188,11 +192,16 @@ async def handle_message(phone: str, name: str, message: str, message_id: str, d
 
         # --- Hablar con humano (funciona desde cualquier estado) ---
         if msg in HUMAN_KEYWORDS:
-            await _handle_human_handoff(phone, name, tenant)
+            await _handle_human_handoff(phone, name, db, tenant)
             return
 
-        # --- Volver al menú (funciona desde cualquier estado) ---
+        # --- Volver al menú (funciona desde cualquier estado, excepto 'volver' en CHOOSING_TIME) ---
         if msg in MENU_KEYWORDS:
+            if msg == "volver":
+                conv_check = get_conversation(db, tenant.id, phone)
+                if conv_check["state"] == "CHOOSING_TIME":
+                    await _handle_choosing_time(phone, name, msg, conv_check, db, tenant)
+                    return
             reset_conversation(db, tenant.id, phone)
 
         # --- Acciones directas (botones de recordatorio / cancelar flujo) ---
@@ -214,7 +223,7 @@ async def handle_message(phone: str, name: str, message: str, message_id: str, d
                 if success:
                     await send_message(phone, "❌ Turno cancelado correctamente. ¡Gracias por avisar!", tenant.wa_phone_number_id, tenant.wa_access_token)
                     if apt:
-                        await _notify_owner_cancellation(tenant, apt, name)
+                        await _notify_owner_cancellation(db, tenant, apt, name)
                 else:
                     await send_message(phone, "No pudimos cancelar el turno 😕 Escribí *menu*.", tenant.wa_phone_number_id, tenant.wa_access_token)
             except Exception as e:
@@ -230,7 +239,7 @@ async def handle_message(phone: str, name: str, message: str, message_id: str, d
                 if success:
                     await send_message(phone, "🔄 Ok, cancelamos el de mañana. Vamos a reprogramarlo:", tenant.wa_phone_number_id, tenant.wa_access_token)
                     if apt:
-                        await _notify_owner_cancellation(tenant, apt, name)
+                        await _notify_owner_cancellation(db, tenant, apt, name)
                     update_conversation(db, tenant.id, phone, "MENU")
                     await _handle_menu(phone, "sacar_turno", get_conversation(db, tenant.id, phone), db, tenant)
                     return
@@ -251,7 +260,7 @@ async def handle_message(phone: str, name: str, message: str, message_id: str, d
 
         if state == "IDLE":
             # Aceptar acciones directas desde botones de confirmación previos
-            if msg in ("sacar_turno", "1", *HOLIDAY_TRIGGER_VALUES):
+            if msg in ("sacar_turno", "sacar_turno_corte", "otro_servicio", "1", *HOLIDAY_TRIGGER_VALUES):
                 update_conversation(db, tenant.id, phone, "MENU")
                 await _handle_menu(phone, msg, get_conversation(db, tenant.id, phone), db, tenant)
             elif msg in ("mis_turnos", "2"):
@@ -291,6 +300,16 @@ async def handle_message(phone: str, name: str, message: str, message_id: str, d
 # IDLE → Mostrar menú con botones
 # ---------------------------------------------------------------------------
 
+def _get_corte_shortcut_service(db: Session, tenant_id: int):
+    """Devuelve el servicio 'Corte' si el tenant tiene >1 servicio activo y existe uno llamado 'Corte'."""
+    services = get_all_services(db, tenant_id)
+    if len(services) <= 1:
+        return None
+    for s in services:
+        if s.name and s.name.strip().lower() == "corte":
+            return s
+    return None
+
 async def _handle_idle(phone: str, name: str, db: Session, tenant: Tenant):
     greeting = f"¡Hola {name}!" if name else "¡Hola!"
     display_phone = tenant.owner_phone
@@ -301,22 +320,31 @@ async def _handle_idle(phone: str, name: str, db: Session, tenant: Tenant):
     body = (f"💈 {greeting} Soy el asistente de *{tenant.name}*{address_line}{contact_msg}\n\n"
             f"¿Qué necesitás?")
 
+    corte_service = _get_corte_shortcut_service(db, tenant.id)
     holiday_dates = get_specific_available_dates(db, tenant.id, HOLIDAY_BOOKING_DATES)
-    if holiday_dates:
-        if len(holiday_dates) == 1:
-            holiday_desc = f"{holiday_dates[0].day} de diciembre"
+    if corte_service or holiday_dates:
+        rows = []
+        if corte_service:
+            price_fmt = f"${corte_service.price:,.0f}".replace(",", ".")
+            rows.append({"id": "sacar_turno_corte", "title": "✂️ Turno para Corte", "description": f"Valor: {price_fmt}"})
+            rows.append({"id": "otro_servicio", "title": "💈 Otro servicio"})
         else:
-            days_prefix = ", ".join(str(d.day) for d in holiday_dates[:-1])
-            holiday_desc = f"{days_prefix} y {holiday_dates[-1].day} de diciembre"
+            rows.append({"id": "sacar_turno", "title": "📅 Sacar turno"})
+
+        if holiday_dates:
+            if len(holiday_dates) == 1:
+                holiday_desc = f"{holiday_dates[0].day} de diciembre"
+            else:
+                days_prefix = ", ".join(str(d.day) for d in holiday_dates[:-1])
+                holiday_desc = f"{days_prefix} y {holiday_dates[-1].day} de diciembre"
+            rows.append({"id": "sacar_turno_fiestas", "title": "🎄 Turno para Fiestas", "description": holiday_desc})
+
+        rows.append({"id": "mis_turnos", "title": "📋 Mis turnos"})
+        rows.append({"id": "cancelar_turno", "title": "❌ Cancelar turno"})
 
         sections = [{
             "title": "Opciones disponibles",
-            "rows": [
-                {"id": "sacar_turno", "title": "📅 Sacar turno"},
-                {"id": "sacar_turno_fiestas", "title": "🎄 Turno para Fiestas", "description": holiday_desc},
-                {"id": "mis_turnos", "title": "📋 Mis turnos"},
-                {"id": "cancelar_turno", "title": "❌ Cancelar turno"},
-            ]
+            "rows": rows,
         }]
         await send_list(phone, body, "Ver opciones", sections, tenant.wa_phone_number_id, tenant.wa_access_token)
     else:
@@ -335,8 +363,17 @@ async def _handle_idle(phone: str, name: str, db: Session, tenant: Tenant):
 
 async def _handle_menu(phone: str, message: str, conv: dict, db: Session, tenant: Tenant):
 
+    # ---- ATAJO DIRECTO A CORTE ----
+    if message == "sacar_turno_corte":
+        corte_service = _get_corte_shortcut_service(db, tenant.id)
+        if corte_service:
+            price_fmt = f"${corte_service.price:,.0f}".replace(",", ".")
+            await _send_date_list(phone, corte_service.id, corte_service.name, price_fmt, db, tenant, holiday_mode=False)
+            return
+        message = "sacar_turno"
+
     # ---- SACAR TURNO ----
-    if message in ("sacar_turno", "1", *HOLIDAY_TRIGGER_VALUES):
+    if message in ("sacar_turno", "otro_servicio", "1", *HOLIDAY_TRIGGER_VALUES):
         holiday_mode = message in HOLIDAY_TRIGGER_VALUES
         services = get_all_services(db, tenant.id)
         if not services:
@@ -575,6 +612,39 @@ async def _handle_choosing_date(phone: str, message: str, conv: dict, db: Sessio
     manana = [t for t in slots if t.hour < 14]
     tarde = [t for t in slots if t.hour >= 14]
 
+    # Si hay <= 9 horarios disponibles en total, saltear CHOOSING_PART_OF_DAY e ir directo a CHOOSING_TIME
+    if len(slots) <= 9:
+        direct_sections = []
+        if manana:
+            direct_sections.append({
+                "title": "🌅 Mañana",
+                "rows": [{"id": f"time_{t.isoformat()}", "title": format_time(t)} for t in manana],
+            })
+        if tarde:
+            direct_sections.append({
+                "title": "☀️ Tarde",
+                "rows": [{"id": f"time_{t.isoformat()}", "title": format_time(t)} for t in tarde],
+            })
+        direct_sections[-1]["rows"].append({"id": "back_to_date", "title": "⬅️ Volver"})
+
+        data = conv["data"].copy()
+        data.update({
+            "chosen_date": chosen_date_iso,
+            "slots": slots_data,
+            "filtered_slots": slots_data,
+            "direct_from_date": True,
+        })
+        update_conversation(db, tenant.id, phone, "CHOOSING_TIME", data)
+        await send_list(
+            phone,
+            f"🕐 *Horarios para el {format_date(chosen_date)}*\n\nElegí el horario que prefieras:",
+            "Ver horarios",
+            direct_sections,
+            tenant.wa_phone_number_id,
+            tenant.wa_access_token,
+        )
+        return
+
     rows = []
     
     def add_part(part_list, base_id, title_prefix, icon):
@@ -713,6 +783,7 @@ async def _handle_choosing_part_of_day(phone: str, message: str, conv: dict, db:
     
     data = conv["data"].copy()
     data["filtered_slots"] = filtered_slots
+    data["direct_from_date"] = False
     update_conversation(db, tenant.id, phone, "CHOOSING_TIME", data)
 
     await send_list(
@@ -730,6 +801,18 @@ async def _handle_choosing_part_of_day(phone: str, message: str, conv: dict, db:
 # ---------------------------------------------------------------------------
 
 async def _handle_choosing_time(phone: str, name: str, message: str, conv: dict, db: Session, tenant: Tenant):
+    if message == "back_to_date" or (
+        (message == "back_to_part_of_day" or message.strip().lower() == "volver")
+        and conv["data"].get("direct_from_date")
+    ):
+        service_id = conv["data"].get("service_id")
+        service_name = conv["data"].get("service_name")
+        service_price = conv["data"].get("service_price", "")
+        holiday_mode = conv["data"].get("holiday_mode", False)
+        if service_id:
+            await _send_date_list(phone, service_id, service_name, service_price, db, tenant, holiday_mode=holiday_mode)
+        return
+
     if message == "back_to_part_of_day" or message.strip().lower() == "volver":
         chosen_date_iso = conv["data"].get("chosen_date")
         if chosen_date_iso:
@@ -795,51 +878,19 @@ async def _handle_choosing_time(phone: str, name: str, message: str, conv: dict,
             {"id": "mis_turnos", "title": "📋 Mis turnos"},
         ]
         await send_reply_buttons(phone, msg, buttons, tenant.wa_phone_number_id, tenant.wa_access_token)
-        
-        owner_phone = tenant.owner_phone or os.getenv("OWNER_PHONE")
-        logger.info(f"Notificando al dueño: owner_phone={repr(owner_phone)}")
-        if owner_phone:
-            client_name = name if name else "Un cliente"
-            try:
-                components = [
-                    {
-                        "type": "body",
-                        "parameters": [
-                            {"type": "text", "text": client_name},
-                            {"type": "text", "text": format_date(chosen_date)},
-                            {"type": "text", "text": format_time(chosen_time)},
-                            {"type": "text", "text": service_name}
-                        ]
-                    }
-                ]
-                logger.info(f"Enviando plantilla nuevo_turno a {owner_phone}")
-                res = await send_template_message(
-                    phone=owner_phone,
-                    template_name="nuevo_turno",
-                    language_code="es_AR",
-                    components=components,
-                    phone_number_id=tenant.wa_phone_number_id,
-                    access_token=tenant.wa_access_token
-                )
-                logger.info(f"Plantilla nuevo_turno enviada correctamente")
-            except Exception as e:
 
-                logger.error(f"No se pudo notificar al dueño del nuevo turno mediante plantilla: {e}")
-                # Fallback por si la plantilla falla por idioma o configuración
-                try:
-                    owner_msg = (
-                        f"🔔 *Nuevo Turno Reservado*\n\n"
-                        f"👤 Cliente: {client_name} ({phone})\n"
-                        f"📅 Fecha: {format_date(chosen_date)}\n"
-                        f"🕐 Hora: {format_time(chosen_time)}\n"
-                        f"✂️ Servicio: {service_name}"
-                    )
-                    await send_message(owner_phone, owner_msg, tenant.wa_phone_number_id, tenant.wa_access_token)
-                except Exception as ex:
-                    logger.error(f"Fallback de mensaje a dueño también falló: {ex}")
-        else:
-            logger.warning("owner_phone está vacío. No se envía notificación al dueño.")
-                
+        client_name = name if name else "Un cliente"
+        try:
+            await notify_tenant_push(
+                db,
+                tenant.id,
+                title=f"Nuevo turno: {client_name}",
+                body=f"{format_date(chosen_date)} {format_time(chosen_time)} - {service_name}",
+                url=f"/admin?fecha={chosen_date.isoformat()}",
+            )
+        except Exception as e:
+            logger.error(f"Error enviando Web Push de nuevo turno al dueño: {e}")
+
         reset_conversation(db, tenant.id, phone)
     else:
         await send_message(phone, "¡Uy! 😅 Alguien reservó ese mismo horario recién.\nElegí otro horario de esta franja por favor.", tenant.wa_phone_number_id, tenant.wa_access_token)
@@ -888,7 +939,7 @@ async def _handle_cancel(phone: str, message: str, conv: dict, db: Session, tena
         ]
         await send_reply_buttons(phone, "❌ Turno cancelado.\n\n¿Querés hacer algo más?", buttons, tenant.wa_phone_number_id, tenant.wa_access_token)
         if apt:
-            await _notify_owner_cancellation(tenant, apt)
+            await _notify_owner_cancellation(db, tenant, apt)
     else:
         await send_message(phone, "No se pudo cancelar el turno 😕\nEscribí *menu* para volver.", tenant.wa_phone_number_id, tenant.wa_access_token)
 
@@ -898,12 +949,8 @@ async def _handle_cancel(phone: str, message: str, conv: dict, db: Session, tena
 # CANCELLATION NOTIFICATION → Avisar al dueño cuando un cliente cancela
 # ---------------------------------------------------------------------------
 
-async def _notify_owner_cancellation(tenant: Tenant, appointment: Appointment, client_name: str | None = None):
-    """Notifica al barbero/dueño que un cliente canceló su turno mediante la plantilla turno_cancelado."""
-    owner_phone = tenant.owner_phone or os.getenv("OWNER_PHONE")
-    if not owner_phone:
-        return
-
+async def _notify_owner_cancellation(db: Session, tenant: Tenant, appointment: Appointment, client_name: str | None = None):
+    """Notifica al barbero/dueño vía Web Push que un cliente canceló su turno."""
     try:
         display_name = client_name
         if not display_name and appointment.client and appointment.client.name:
@@ -912,75 +959,39 @@ async def _notify_owner_cancellation(tenant: Tenant, appointment: Appointment, c
             display_name = "Un cliente"
 
         service_name = appointment.service.name if appointment.service else "Corte"
-        components = [
-            {
-                "type": "body",
-                "parameters": [
-                    {"type": "text", "text": display_name},
-                    {"type": "text", "text": format_date(appointment.date)},
-                    {"type": "text", "text": format_time(appointment.time)},
-                    {"type": "text", "text": service_name}
-                ]
-            }
-        ]
-        logger.info(f"Enviando plantilla turno_cancelado a {owner_phone} para turno #{appointment.id}")
-        await send_template_message(
-            phone=owner_phone,
-            template_name="turno_cancelado",
-            language_code="es_AR",
-            components=components,
-            phone_number_id=tenant.wa_phone_number_id,
-            access_token=tenant.wa_access_token
+        await notify_tenant_push(
+            db,
+            tenant.id,
+            title=f"Turno cancelado: {display_name}",
+            body=f"{format_date(appointment.date)} {format_time(appointment.time)} - {service_name}",
+            url=f"/admin?fecha={appointment.date.isoformat()}",
         )
-        logger.info(f"Plantilla turno_cancelado enviada correctamente a {owner_phone}")
     except Exception as e:
-        logger.error(f"No se pudo notificar al dueño de la cancelación: {e}")
+        logger.error(f"Error enviando Web Push de cancelación al dueño: {e}")
 
 # ---------------------------------------------------------------------------
 # HUMAN HANDOFF → Avisar al dueño
 # ---------------------------------------------------------------------------
 
-async def _handle_human_handoff(phone: str, name: str, tenant: Tenant):
+async def _handle_human_handoff(phone: str, name: str, db: Session, tenant: Tenant):
     await send_message(phone, "👤 ¡Dale! Le aviso al equipo que querés hablar.\nTe van a contestar a la brevedad 🙌", tenant.wa_phone_number_id, tenant.wa_access_token)
 
-    if tenant.owner_phone:
-        client_name = name if name else "Un cliente"
-        
-        # Limpiar prefijo 549/54 del teléfono si existe
-        clean_phone = phone
-        if clean_phone.startswith("549"):
-            clean_phone = clean_phone[3:]
-        elif clean_phone.startswith("54"):
-            clean_phone = clean_phone[2:]
-            
-        try:
-            components = [
-                {
-                    "type": "body",
-                    "parameters": [
-                        {"type": "text", "text": client_name},
-                        {"type": "text", "text": clean_phone}
-                    ]
-                }
-            ]
-            await send_template_message(
-                phone=tenant.owner_phone,
-                template_name="solicitud_contacto",
-                language_code="es_AR",
-                components=components,
-                phone_number_id=tenant.wa_phone_number_id,
-                access_token=tenant.wa_access_token
-            )
-        except Exception as e:
-            logger.error(f"No se pudo notificar al dueño con plantilla solicitud_contacto: {e}")
-            try:
-                await send_message(
-                    tenant.owner_phone,
-                    f"🔔 *Atención*\n\n{client_name} (tel: {clean_phone}) quiere hablar con vos desde el bot de WhatsApp.",
-                    tenant.wa_phone_number_id,
-                    tenant.wa_access_token
-                )
-            except Exception as ex:
-                logger.error(f"Fallback texto a dueño falló: {ex}")
+    client_name = name if name else "Un cliente"
+    clean_phone = phone
+    if clean_phone.startswith("549"):
+        clean_phone = clean_phone[3:]
+    elif clean_phone.startswith("54"):
+        clean_phone = clean_phone[2:]
+
+    try:
+        await notify_tenant_push(
+            db,
+            tenant.id,
+            title="Cliente solicita hablar",
+            body=f"{client_name} ({clean_phone}) quiere hablar con vos",
+            url="/admin",
+        )
+    except Exception as e:
+        logger.error(f"Error enviando Web Push de handoff al dueño: {e}")
 
     update_conversation(db, tenant.id, phone, "HANDOFF")

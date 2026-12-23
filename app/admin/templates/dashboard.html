@@ -52,6 +52,17 @@
         Crear Nuevo Turno
     </button>
 
+    <div id="pushBanner" class="card" style="display: none; margin-bottom: 1.5rem; align-items: center; justify-content: space-between; gap: 1rem;">
+        <div>
+            <div style="font-weight: 600; font-size: 0.95rem;">🔔 Activá los avisos de nuevos turnos</div>
+            <div style="font-size: 0.8rem; color: var(--text-secondary);">Recibí alertas gratis en este dispositivo cuando reserven o cancelen.</div>
+        </div>
+        <div style="display: flex; gap: 0.5rem; flex-shrink: 0;">
+            <button type="button" class="btn-primary" style="padding: 0.5rem 0.9rem; font-size: 0.82rem;" onclick="enablePushFromBanner()">Activar</button>
+            <button type="button" class="btn-secondary" style="padding: 0.5rem 0.75rem; font-size: 0.82rem;" onclick="dismissPushBanner()">Luego</button>
+        </div>
+    </div>
+
     <h2 class="timeline-header">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line><polyline points="10 9 9 9 8 9"></polyline></svg>
         Agenda del día
@@ -362,6 +373,37 @@
         submitBtn.textContent = 'Guardando...';
         setTimeout(() => { submitBtn.disabled = true; }, 0);
     });
+
+    async function initPushBanner() {
+        const banner = document.getElementById('pushBanner');
+        if (!banner || !window.TurnoFlowPush || !window.TurnoFlowPush.isSupported()) return;
+        if (localStorage.getItem('push_banner_dismissed') === 'true') return;
+        if (Notification.permission === 'denied') return;
+        try {
+            const sub = await window.TurnoFlowPush.getSubscription();
+            if (!sub) {
+                banner.style.display = 'flex';
+            }
+        } catch (e) {}
+    }
+
+    async function enablePushFromBanner() {
+        const banner = document.getElementById('pushBanner');
+        try {
+            await window.TurnoFlowPush.subscribe();
+            if (banner) banner.style.display = 'none';
+        } catch (e) {
+            alert(e.message || 'No se pudieron activar las notificaciones.');
+        }
+    }
+
+    function dismissPushBanner() {
+        localStorage.setItem('push_banner_dismissed', 'true');
+        const banner = document.getElementById('pushBanner');
+        if (banner) banner.style.display = 'none';
+    }
+
+    document.addEventListener('DOMContentLoaded', initPushBanner);
 </script>
 
 {% endblock %}

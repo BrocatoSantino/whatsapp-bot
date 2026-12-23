@@ -41,7 +41,7 @@ def _freeze_cron_now(monkeypatch, frozen_art_dt: datetime.datetime):
     monkeypatch.setattr(reminders.datetime, "datetime", FrozenDateTime)
 
 
-def test_send_tomorrow_reminders_skips_appointments_created_today_art(db_session, monkeypatch):
+def test_send_tomorrow_reminders_skips_recent_and_invalid_phones(db_session, monkeypatch):
     ar_tz = datetime.timezone(datetime.timedelta(hours=-3))
     # Cron corre el 2026-12-23 a las 20:00 ART
     _freeze_cron_now(monkeypatch, datetime.datetime(2026, 12, 23, 20, 0, tzinfo=ar_tz))
@@ -61,43 +61,57 @@ def test_send_tomorrow_reminders_skips_appointments_created_today_art(db_session
     db_session.flush()
 
     c_today = Client(tenant_id=tenant.id, phone="543329111111", name="Hoy")
-    c_yesterday_late = Client(tenant_id=tenant.id, phone="543329222222", name="Ayer Noche")
-    c_old = Client(tenant_id=tenant.id, phone="543329333333", name="Anteayer")
-    db_session.add_all([c_today, c_yesterday_late, c_old])
+    c_less_24h = Client(tenant_id=tenant.id, phone="543329222222", name="Ayer Noche")
+    c_over_24h = Client(tenant_id=tenant.id, phone="543329333333", name="Ayer Tarde")
+    c_old = Client(tenant_id=tenant.id, phone="543329444444", name="Anteayer")
+    c_manual = Client(tenant_id=tenant.id, phone="manual_1798047433508_31f73e", name="Manual")
+    c_fijo = Client(tenant_id=tenant.id, phone="fijo_99", name="Fijo")
+    c_invalid = Client(tenant_id=tenant.id, phone="123", name="Invalido")
+    db_session.add_all([c_today, c_less_24h, c_over_24h, c_old, c_manual, c_fijo, c_invalid])
     db_session.flush()
 
     tomorrow = datetime.date(2026, 12, 24)
-    # 1) Creado hoy 2026-12-23 14:44 ART (17:44 UTC) -> debe omitirse
+    # 1) Creado hoy 14:44 ART (17:44 UTC) -> omitido
     apt_today = Appointment(
-        tenant_id=tenant.id,
-        client_id=c_today.id,
-        service_id=service.id,
-        date=tomorrow,
-        time=datetime.time(10, 0),
-        status="confirmed",
+        tenant_id=tenant.id, client_id=c_today.id, service_id=service.id,
+        date=tomorrow, time=datetime.time(10, 0), status="confirmed",
         created_at=datetime.datetime(2026, 12, 23, 17, 44),
     )
-    # 2) Creado ayer 2026-12-22 22:30 ART (2026-12-23 01:30 UTC) -> debe enviarse
-    apt_yesterday_late = Appointment(
-        tenant_id=tenant.id,
-        client_id=c_yesterday_late.id,
-        service_id=service.id,
-        date=tomorrow,
-        time=datetime.time(11, 0),
-        status="confirmed",
+    # 2) Creado ayer 22:30 ART (2026-12-23 01:30 UTC -> hace 21.5h < 24h) -> omitido
+    apt_less_24h = Appointment(
+        tenant_id=tenant.id, client_id=c_less_24h.id, service_id=service.id,
+        date=tomorrow, time=datetime.time(11, 0), status="confirmed",
         created_at=datetime.datetime(2026, 12, 23, 1, 30),
     )
-    # 3) Creado anteayer -> debe enviarse
+    # 3) Creado ayer 19:00 ART (2026-12-22 22:00 UTC -> hace 25h >= 24h) -> enviado
+    apt_over_24h = Appointment(
+        tenant_id=tenant.id, client_id=c_over_24h.id, service_id=service.id,
+        date=tomorrow, time=datetime.time(11, 30), status="confirmed",
+        created_at=datetime.datetime(2026, 12, 22, 22, 0),
+    )
+    # 4) Creado anteayer -> enviado
     apt_old = Appointment(
-        tenant_id=tenant.id,
-        client_id=c_old.id,
-        service_id=service.id,
-        date=tomorrow,
-        time=datetime.time(12, 0),
-        status="confirmed",
+        tenant_id=tenant.id, client_id=c_old.id, service_id=service.id,
+        date=tomorrow, time=datetime.time(12, 0), status="confirmed",
         created_at=datetime.datetime(2026, 12, 21, 15, 0),
     )
-    db_session.add_all([apt_today, apt_yesterday_late, apt_old])
+    # 5-7) Teléfonos internos/inválidos aunque creados hace días -> omitidos
+    apt_manual = Appointment(
+        tenant_id=tenant.id, client_id=c_manual.id, service_id=service.id,
+        date=tomorrow, time=datetime.time(13, 0), status="confirmed",
+        created_at=datetime.datetime(2026, 12, 20, 15, 0),
+    )
+    apt_fijo = Appointment(
+        tenant_id=tenant.id, client_id=c_fijo.id, service_id=service.id,
+        date=tomorrow, time=datetime.time(14, 0), status="confirmed",
+        created_at=datetime.datetime(2026, 12, 20, 15, 0),
+    )
+    apt_invalid = Appointment(
+        tenant_id=tenant.id, client_id=c_invalid.id, service_id=service.id,
+        date=tomorrow, time=datetime.time(15, 0), status="confirmed",
+        created_at=datetime.datetime(2026, 12, 20, 15, 0),
+    )
+    db_session.add_all([apt_today, apt_less_24h, apt_over_24h, apt_old, apt_manual, apt_fijo, apt_invalid])
     db_session.commit()
 
     sent_phones = []
@@ -110,4 +124,4 @@ def test_send_tomorrow_reminders_skips_appointments_created_today_art(db_session
 
     asyncio.run(reminders.send_tomorrow_reminders())
 
-    assert sent_phones == ["543329222222", "543329333333"]
+    assert sent_phones == ["543329333333", "543329444444"]
